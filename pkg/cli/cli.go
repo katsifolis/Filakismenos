@@ -576,6 +576,7 @@ func Execute(args []string) (err error) {
 		seenInc[minimp3Inc] = true
 		runtimeIncludeDirs = append(runtimeIncludeDirs, minimp3Inc)
 	}
+	runtimeCFiles = dropUnusedLibraryModules(runtimeCFiles, hle.Imports)
 	slices.Sort(runtimeCFiles)
 	slices.Sort(runtimeIncludeDirs)
 
@@ -718,8 +719,8 @@ func finishBuild(ctx context.Context, ev *events.Writer, cfg *Config, targetBin,
 }
 
 func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel, profile string, asan, debug bool) error {
-	ftCflags, ftLibs := findFreeType()
-	ffCflags, ffLibs := findFFmpeg()
+	ftCflags, ftLibs := freeTypeFor(cFiles)
+	ffCflags, ffLibs := ffmpegFor(cFiles)
 
 	var sb strings.Builder
 	sb.WriteString("ninja_required_version = 1.5\n\n")
@@ -978,15 +979,15 @@ func ninjaLinkBuild(target string, objs, libs []string) string {
 // the number of files compiled so far and the total, as files complete. When ctx ends, the
 // running ninja or clang process groups are stopped and errBuildCancelled is returned.
 func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel, profile string, asan, debug bool, progress func(done, total int64)) error {
-	ftCflags, ftLibs := findFreeType()
+	ftCflags, ftLibs := freeTypeFor(cFiles)
 	if len(ftCflags)+len(ftLibs) == 0 {
-		logln("             FreeType: not found")
+		logln("             FreeType: not needed or not found")
 	} else {
 		logf("             FreeType: %s\n", strings.Join(append(slices.Clone(ftCflags), ftLibs...), " "))
 	}
-	ffCflags, ffLibs := findFFmpeg()
+	ffCflags, ffLibs := ffmpegFor(cFiles)
 	if len(ffCflags)+len(ffLibs) == 0 {
-		logln("             FFmpeg: not found")
+		logln("             FFmpeg: not needed or not found")
 	} else {
 		logf("             FFmpeg: %s\n", strings.Join(append(slices.Clone(ffCflags), ffLibs...), " "))
 	}

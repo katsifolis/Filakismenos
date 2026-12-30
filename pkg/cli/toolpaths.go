@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"ps4-recomp/pkg/emitter"
 )
 
 // homebrewFreeType is the Homebrew prefix of FreeType on Apple Silicon.
@@ -79,6 +82,49 @@ func freeTypeIn(dirs []string, pkgConfig func(args ...string) ([]byte, error), b
 		libs = []string{"-L" + filepath.Join(brewDir, "lib"), "-lfreetype"}
 	}
 	return cflags, libs
+}
+
+// libraryModules are the runtime modules that need FreeType or FFmpeg, and how the names of their
+// shims start.
+var libraryModules = map[string]string{
+	"libSceFont":     "shim_sceFont",
+	"libSceFreeType": "shim_FT_",
+	"libSceAvPlayer": "shim_sceAvPlayer",
+}
+
+// isModuleSource reports whether file is a source of the runtime module.
+func isModuleSource(file, module string) bool {
+	return strings.HasSuffix(filepath.Dir(file), filepath.Join("runtime", "modules", module))
+}
+
+// dropUnusedLibraryModules leaves out the sources of the libraryModules the game imports nothing
+// from, so that it builds without FreeType and FFmpeg. The emitter's weak fallbacks stand in for
+// their shims.
+func dropUnusedLibraryModules(files []string, imports []emitter.ImportSymbol) []string {
+	return slices.DeleteFunc(files, func(file string) bool {
+		for module, shim := range libraryModules {
+			if isModuleSource(file, module) {
+				return !slices.ContainsFunc(imports, func(i emitter.ImportSymbol) bool { return strings.HasPrefix(i.Shim, shim) })
+			}
+		}
+		return false
+	})
+}
+
+// freeTypeFor and ffmpegFor are findFreeType and findFFmpeg for a build that has a source of a
+// module that needs the library, and nil, nil for any other build.
+func freeTypeFor(files []string) (cflags, libs []string) {
+	if slices.ContainsFunc(files, func(f string) bool { return isModuleSource(f, "libSceFont") || isModuleSource(f, "libSceFreeType") }) {
+		return findFreeType()
+	}
+	return nil, nil
+}
+
+func ffmpegFor(files []string) (cflags, libs []string) {
+	if slices.ContainsFunc(files, func(f string) bool { return isModuleSource(f, "libSceAvPlayer") }) {
+		return findFFmpeg()
+	}
+	return nil, nil
 }
 
 func fileExists(p string) bool {

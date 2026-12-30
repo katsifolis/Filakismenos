@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"ps4-recomp/pkg/emitter"
 )
 
 func touch(t *testing.T, path string, mode os.FileMode) {
@@ -175,5 +177,33 @@ func TestNinjaBuildPathsWithSpace(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("build.ninja lacks %q:\n%s", want, text)
 		}
+	}
+}
+
+// A module that needs FreeType or FFmpeg is compiled, and its library looked for, only when the
+// game imports one of its functions.
+func TestLibraryModulesOnlyWhenImported(t *testing.T) {
+	font, player, pad := "b/runtime/modules/libSceFont/ps4_font.c", "b/runtime/modules/libSceAvPlayer/ps4_avplayer.cpp", "b/runtime/modules/libScePad/ps4_pad.c"
+	fontFt := "b/runtime/modules/libSceFontFt/ps4_font_ft.c" // needs no FreeType
+	for _, c := range []struct {
+		shims, want []string
+	}{
+		{[]string{"shim_scePadRead"}, []string{fontFt, pad}},
+		{[]string{"shim_scePadRead", "shim_sceFontOpenFontFile"}, []string{font, fontFt, pad}},
+		{[]string{"shim_sceAvPlayerInit"}, []string{player, fontFt, pad}},
+	} {
+		var imports []emitter.ImportSymbol
+		for _, s := range c.shims {
+			imports = append(imports, emitter.ImportSymbol{Shim: s})
+		}
+		if got := dropUnusedLibraryModules([]string{font, player, fontFt, pad}, imports); !slices.Equal(got, c.want) {
+			t.Errorf("imports %v: sources %v, want %v", c.shims, got, c.want)
+		}
+	}
+	if cflags, libs := freeTypeFor([]string{fontFt, pad}); cflags != nil || libs != nil {
+		t.Errorf("FreeType without libSceFont: %v %v", cflags, libs)
+	}
+	if cflags, libs := ffmpegFor([]string{font, pad}); cflags != nil || libs != nil {
+		t.Errorf("FFmpeg without libSceAvPlayer: %v %v", cflags, libs)
 	}
 }

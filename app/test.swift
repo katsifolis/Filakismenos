@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Tests of the app's checks, with made-up folders:
+// Tests of the app with made-up folders and a stand-in for ps4-recomp:
 //   swiftc -D TEST -target arm64-apple-macos26.0 app/Filakismenos.swift app/test.swift -o test && ./test
 // With a game folder, and optionally a libSceNgs2.sprx, it builds the game as the app does; it has to
 // be inside a copy of the app then (Contents/MacOS), for its Resources.
-// With --picture <file.png> it draws the window into a file.
+// With --picture <file.png> [folder…] it draws the window into a file, after looking for the game there.
 
 import SwiftUI
 
@@ -56,45 +56,146 @@ func testChecks() throws -> Int {
         print(fits ? "ok  " : "FAIL", name, "->", got ?? "fits")
         if !fits { wrong += 1 }
     }
-    // a Homebrew folder with one of the three packages
-    let brew = root.appending(path: "brew")
-    try files.createDirectory(at: brew.appending(path: "opt/ninja/bin"), withIntermediateDirectories: true)
-    try Data().write(to: brew.appending(path: "opt/ninja/bin/ninja"))
-    let check = homebrewCheck(prefix: brew.path)
-    let fits = !check.ok && check.command == "brew install freetype ffmpeg" && check.hint.contains("brew.sh")
-    print(fits ? "ok  " : "FAIL", "Homebrew ->", check.hint, check.command ?? "")
-    return wrong + (fits ? 0 : 1)
+    return wrong
+}
+
+func report(_ fits: Bool, _ name: String, _ got: String) -> Int {
+    print(fits ? "ok  " : "FAIL", name, "->", got)
+    return fits ? 0 : 1
+}
+
+/// What the app finds in a folder, and what it says when there is nothing.
+@MainActor func testFind() async throws -> Int {
+    let files = FileManager.default, root = files.temporaryDirectory.appending(path: "filakismenos-find-\(getpid())").resolvingSymlinksInPath()
+    defer { try? files.removeItem(at: root) }
+    let elf: [UInt8] = [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 9]
+    func put(_ bytes: [UInt8], _ path: String) throws {
+        let file = root.appending(path: path)
+        try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(bytes).write(to: file)
+    }
+    func game(_ path: String, _ id: String) throws {
+        try put(makeSFO([("APP_VER", "01.00"), ("TITLE_ID", id)]), "\(path)/sce_sys/param.sfo")
+        try put(elf, "\(path)/eboot.bin")
+    }
+    try game("disk/A other game", "CUSA00001")
+    try game("disk/ps4/dumps/The Last Guardian", titleID)
+    try put(elf, "disk/console/lib/libSceNgs2.sprx")
+    try game("disk/Tool.app/game", titleID)
+    try game("disk/.hidden/game", titleID)
+    try put([0x7F, 0x43, 0x4E, 0x54], "download/game.pkg")
+    try game("deep/1/2/3/4/5/6/game", titleID)
+
+    func short(_ url: URL?) -> String { url.map { $0.standardizedFileURL.path.replacingOccurrences(of: root.path + "/", with: "") } ?? "none" }
+    let cases: [(String, [String], game: String, module: String)] = [
+        ("a disk", ["disk"], "disk/ps4/dumps/The Last Guardian", "disk/console/lib/libSceNgs2.sprx"),
+        ("the game folder", ["disk/ps4/dumps/The Last Guardian"], "disk/ps4/dumps/The Last Guardian", "none"),
+        ("game folder and library", ["disk/ps4/dumps/The Last Guardian", "disk/console/lib/libSceNgs2.sprx"], "disk/ps4/dumps/The Last Guardian", "disk/console/lib/libSceNgs2.sprx"),
+        ("only another game", ["disk/A other game"], "disk/A other game", "none"),
+        ("only the library", ["disk/console"], "none", "disk/console/lib/libSceNgs2.sprx"),
+        ("a package", ["download/game.pkg"], "none", "none"),
+        ("too deep", ["deep"], "none", "none"),
+    ]
+    var wrong = 0
+    for (name, picked, game, module) in cases {
+        let found = find(in: picked.map { root.appending(path: $0) })
+        wrong += report(short(found.game) == game && short(found.module) == module, "find: \(name)", "\(short(found.game)), \(short(found.module))")
+    }
+    let model = Model()
+    for (picked, answer) in [("download", "does not open packages"), ("deep", "The game is not in there"), ("disk", "")] {
+        await model.add([root.appending(path: picked)])
+        wrong += report(answer.isEmpty ? model.status.isEmpty && model.gameFits : model.failed && model.status.contains(answer), "add: \(picked)", model.status)
+    }
+    return wrong
+}
+
+/// The button: it builds once, then plays; a new sound library or a failed build needs a build again.
+@MainActor func testStart() async throws -> Int {
+    let files = FileManager.default, game = support.appending(path: "game"), calls = support.appending(path: "calls")
+    try files.createDirectory(at: game.appending(path: "sce_sys"), withIntermediateDirectories: true)
+    try Data(makeSFO([("APP_VER", "01.00"), ("TITLE_ID", titleID)])).write(to: game.appending(path: "sce_sys/param.sfo"))
+    for file in ["eboot.bin", "libSceNgs2.sprx"] { try Data([0x7F, 0x45, 0x4C, 0x46]).write(to: game.appending(path: file)) }
+    let tool = Bundle.main.resourceURL!.appending(path: "ps4-recomp")
+    guard !files.fileExists(atPath: tool.path) else { return report(false, "button", "run this test outside of the app") }
+    defer { try? files.removeItem(at: tool) }
+    func standIn(_ result: String) throws {
+        try """
+        #!/bin/sh
+        echo build >> calls
+        mkdir -p build/eboot.app/Contents/MacOS
+        printf '#!/bin/sh\\necho play >> calls\\n' > build/eboot.app/Contents/MacOS/eboot
+        chmod +x build/eboot.app/Contents/MacOS/eboot
+        echo '{"event":"progress","stage":"compile","done":1,"total":2}'
+        echo '\(result)'
+        """.write(to: tool, atomically: true, encoding: .utf8)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+    }
+    let model = Model()
+    var wrong = 0
+    func press(_ name: String, _ want: String) async {
+        try? files.removeItem(at: calls)
+        await model.start()
+        let got = ((try? String(contentsOf: calls, encoding: .utf8)) ?? "").split(separator: "\n").joined(separator: " ")
+        wrong += report(got == want, "button: \(name)", "\(got). \(model.status)")
+    }
+    model.game = game
+    model.module = nil
+    wrong += report(!model.canStart, "button: tools missing", "disabled")
+    model.checks = [Check(id: "all", ok: true)]
+    wrong += report(model.canStart && !model.ready, "button: ready to build", "enabled")
+    try standIn(#"{"event":"done"}"#)
+    await press("first time", "build play")
+    await press("second time", "play")
+    model.checks = []
+    wrong += report(model.canStart, "button: built, tools gone", "enabled")
+    model.module = game.appending(path: "libSceNgs2.sprx")
+    await press("with the sound library", "build play")
+    model.module = nil
+    try standIn(#"{"event":"error","message":"no luck"}"#)
+    await press("build fails", "build")
+    wrong += report(model.failed && !model.ready && model.status.contains("no luck"), "button: after the failure", "not ready")
+    return wrong
 }
 
 @main struct Test {
     @MainActor static func main() async throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        let home = FileManager.default.temporaryDirectory.appending(path: "filakismenos-home-\(getpid())")
+        if arguments.isEmpty {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            setenv("CFFIXED_USER_HOME", home.path, 1) // before the first use of `support`
+        }
         if arguments.first == "--picture" {
             let model = Model()
             await model.check()
+            if arguments.count > 2 { await model.add(arguments[2...].map { URL(filePath: $0) }) }
             _ = NSApplication.shared
             let view = NSHostingView(rootView: ContentView(model: model))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
             window.contentView = view
             view.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .seconds(1))
             let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
             view.cacheDisplay(in: view.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])!.write(to: URL(filePath: arguments[1]))
-        } else if let game = arguments.first {
+        } else if !arguments.isEmpty {
             let model = Model()
             await model.check()
-            model.game = URL(filePath: game)
-            model.module = arguments.count > 1 ? URL(filePath: arguments[1]) : nil
+            model.game = nil
+            model.module = nil
+            await model.add(arguments.map { URL(filePath: $0) })
             for c in model.checks { print(c.ok ? "ok  " : "FAIL", c.id, c.ok ? "" : c.hint) }
-            guard model.canBuild else { print(model.gameError ?? "", model.moduleError ?? ""); exit(1) }
+            guard model.canStart else { print(model.gameError ?? "", model.moduleError ?? ""); exit(1) }
             let start = Date()
             await model.build()
-            print(model.status, "after \(Int(Date().timeIntervalSince(start))) s, can play: \(model.canPlay)")
+            print(model.status, "after \(Int(Date().timeIntervalSince(start))) s, ready: \(model.ready)")
             exit(model.failed ? 1 : 0)
         } else {
             for c in macChecks() { print("this Mac:", c.ok, c.id, c.ok ? "" : "\(c.hint) \(c.command ?? "")") }
-            let wrong = try testChecks()
+            var wrong = try testChecks()
+            wrong += try await testFind()
+            wrong += try await testStart()
+            try? FileManager.default.removeItem(at: home)
             print("\(wrong) wrong")
             exit(wrong == 0 ? 0 : 1)
         }

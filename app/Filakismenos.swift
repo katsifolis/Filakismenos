@@ -67,6 +67,31 @@ func gameProblem(_ folder: URL) -> String? {
     return executableProblem(eboot)
 }
 
+struct Found {
+    var game, module: URL?
+    var package = false
+}
+
+/// Looks for the game and the sound library in what the player picked: the files themselves, a folder around them or a disk.
+/// If no game fits, it is the first one that does not, for the reason.
+func find(in picked: [URL]) -> Found {
+    let files = FileManager.default, keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+    var found = Found(), other: URL?, level = picked
+    for _ in 0...5 where found.game == nil || found.module == nil {
+        for item in level {
+            if item.lastPathComponent == "libSceNgs2.sprx" { found.module = found.module ?? item }
+            if item.pathExtension.lowercased() == "pkg" { found.package = true }
+            if files.fileExists(atPath: item.appending(path: "sce_sys/param.sfo").path) {
+                if gameProblem(item) == nil { found.game = found.game ?? item } else { other = other ?? item }
+            }
+        }
+        level = level.filter { (try? $0.resourceValues(forKeys: Set(keys))).map { $0.isDirectory == true && $0.isPackage != true } ?? false }
+            .flatMap { (try? files.contentsOfDirectory(at: $0, includingPropertiesForKeys: keys, options: .skipsHiddenFiles)) ?? [] }
+    }
+    found.game = found.game ?? other
+    return found
+}
+
 // MARK: The Mac
 
 struct Check: Identifiable {
@@ -76,9 +101,11 @@ struct Check: Identifiable {
     var command: String?
 }
 
-/// Finder starts apps without Homebrew in PATH.
+let installTools = "xcode-select --install"
+
+/// Only the tools of macOS and Apple: ninja is in the app.
 var toolEnvironment: [String: String] {
-    ProcessInfo.processInfo.environment.merging(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"]) { $1 }
+    ProcessInfo.processInfo.environment.merging(["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]) { $1 }
 }
 
 func run(_ tool: String, _ arguments: [String]) -> (ok: Bool, output: String) {
@@ -97,7 +124,7 @@ func run(_ tool: String, _ arguments: [String]) -> (ok: Bool, output: String) {
 func compilerCheck() -> Check {
     let name = "Xcode command line tools 26 or later"
     guard run("/usr/bin/xcode-select", ["-p"]).ok else {
-        return Check(id: name, ok: false, hint: "Not installed.", command: "xcode-select --install")
+        return Check(id: name, ok: false, hint: "Not installed. They are free, from Apple, and take more than 1 GB. This window goes on by itself when they are there.", command: installTools)
     }
     let sdk = run("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-version"])
     guard sdk.ok, let major = Int(sdk.output.prefix { $0 != "." }) else {
@@ -106,22 +133,12 @@ func compilerCheck() -> Check {
     return Check(id: name, ok: major >= 26, hint: "Too old (SDK \(sdk.output)). Update them in System Settings, General, Software Update.")
 }
 
-func homebrewCheck(prefix: String = "/opt/homebrew") -> Check {
-    let missing = [("ninja", "bin/ninja"), ("freetype", "include/freetype2/ft2build.h"), ("ffmpeg", "include/libavcodec/avcodec.h")]
-        .filter { !FileManager.default.fileExists(atPath: "\(prefix)/opt/\($0.0)/\($0.1)") }.map(\.0)
-    let brew = FileManager.default.fileExists(atPath: "\(prefix)/bin/brew")
-    return Check(id: "Homebrew packages ninja, freetype and ffmpeg", ok: missing.isEmpty,
-                 hint: brew ? "Missing: \(missing.joined(separator: ", "))." : "Homebrew is not installed, see https://brew.sh. Then:",
-                 command: "brew install \(missing.joined(separator: " "))")
-}
-
 func macChecks() -> [Check] {
     let free = (try? URL.homeDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
     return [
         Check(id: "Apple Silicon, macOS 26 or later, Metal 4", ok: MTLCreateSystemDefaultDevice()?.supportsFamily(.metal4) ?? false,
               hint: "The graphics chip of this Mac does not support Metal 4."),
         compilerCheck(),
-        homebrewCheck(),
         Check(id: "\(neededGB) GB of free disk space", ok: free >= Int64(neededGB) * 1_000_000_000, hint: "\(free / 1_000_000_000) GB are free."),
     ]
 }
@@ -163,7 +180,7 @@ struct Event: Decodable {
     var checks: [Check] = []
     var game = UserDefaults.standard.url(forKey: "game") { didSet { UserDefaults.standard.set(game, forKey: "game") } }
     var module = UserDefaults.standard.url(forKey: "module") { didSet { UserDefaults.standard.set(module, forKey: "module") } }
-    var built = FileManager.default.fileExists(atPath: builtGame.path)
+    var built = UserDefaults.standard.string(forKey: "built") { didSet { UserDefaults.standard.set(built, forKey: "built") } }
     var status = ""
     var failed = false
     var progress: Double?
@@ -173,11 +190,32 @@ struct Event: Decodable {
     var gameError: String? { game.flatMap(gameProblem) }
     var moduleError: String? { module.flatMap(executableProblem) }
     var gameFits: Bool { game != nil && gameError == nil }
-    var canBuild: Bool { gameFits && moduleError == nil && !checks.isEmpty && checks.allSatisfy(\.ok) && builder == nil && player == nil }
-    var canPlay: Bool { built && gameFits && builder == nil && player == nil }
+    var macFits: Bool { !checks.isEmpty && checks.allSatisfy(\.ok) }
+    /// What a finished game is made of: with another app version, game or sound library it is built again.
+    var recipe: String { "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "") \(game?.path ?? "") \(module?.path ?? "")" }
+    var ready: Bool { built == recipe && FileManager.default.fileExists(atPath: builtGame.path) }
+    var canStart: Bool { gameFits && builder == nil && player == nil && (ready || macFits && moduleError == nil) }
 
     func check() async {
         checks = await Task.detached { macChecks() }.value
+    }
+
+    func add(_ picked: [URL]) async {
+        guard builder == nil, player == nil else { return }
+        failed = false
+        status = "Looking for the game"
+        let found = await Task.detached { find(in: picked) }.value
+        game = found.game ?? game
+        module = found.module ?? module
+        failed = found.game == nil && found.module == nil
+        status = !failed ? "" : found.package
+            ? "This is a package (.pkg). Its content is encrypted, and this app does not open packages. It needs the folder with the decrypted dump of your own copy."
+            : "The game is not in there. Choose the folder that contains eboot.bin and sce_sys, or one around it."
+    }
+
+    func start() async {
+        if !ready { await build() }
+        if ready { await play() }
     }
 
     func log(_ url: URL) throws -> FileHandle {
@@ -188,8 +226,9 @@ struct Event: Decodable {
 
     func build() async {
         guard let game, let resources = Bundle.main.resourceURL else { return }
-        let p = Process(), out = Pipe()
+        let p = Process(), out = Pipe(), recipe = recipe
         builder = p
+        built = nil
         failed = false
         status = "Starting"
         var error: String?, done = false
@@ -221,7 +260,7 @@ struct Event: Decodable {
         } catch let e { error = e.localizedDescription }
         builder = nil
         progress = nil
-        built = FileManager.default.fileExists(atPath: builtGame.path)
+        built = done ? recipe : nil
         failed = !done
         status = done ? "The game is ready." : "Not built: \((error ?? "ps4-recomp ended without a result").prefix(400))"
     }
@@ -260,79 +299,86 @@ struct ContentView: View {
 
     var body: some View {
         Form {
-            Section("1. Your Mac") {
-                ForEach(model.checks) { c in
+            Section {
+                HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        mark(c.ok, c.id)
-                        if !c.ok {
-                            Text(c.hint).foregroundStyle(.secondary)
-                            if let command = c.command {
-                                HStack {
-                                    Text(command).font(.body.monospaced()).textSelection(.enabled)
-                                    Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(command, forType: .string) }
-                                }
+                        if let game = model.game { mark(model.gameFits, game.path) } else { Text("Drop your game folder here").font(.title2) }
+                        if let error = model.gameError { Text(error).foregroundStyle(.red) }
+                    }
+                    Spacer()
+                    Button("Choose…") { choose() }.disabled(model.builder != nil || model.player != nil)
+                }
+                if let module = model.module {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            mark(model.moduleError == nil, module.path)
+                            if let error = model.moduleError { Text(error).foregroundStyle(.red) }
+                        }
+                        Spacer()
+                        Button("Go On Without It") { model.module = nil }.disabled(model.builder != nil || model.player != nil)
+                    }
+                } else if model.game != nil {
+                    Text("Without the sound library libSceNgs2.sprx of your own console a built-in replacement mixes the sound, and part of the sound is missing. You can drop the file here.")
+                        .foregroundStyle(.secondary)
+                }
+            } header: { Text("Your game") } footer: {
+                Text("The decrypted dump of your own copy of The Last Guardian, \(titleID), version \(appVersion). A folder around it or a whole disk will do: the app finds the game in it, and libSceNgs2.sprx. The files are only read and have to stay where they are.")
+            }
+            Section("Your Mac") {
+                if model.macFits { mark(true, "Everything the app needs is there.") }
+                ForEach(model.checks.filter { !$0.ok }) { c in
+                    VStack(alignment: .leading, spacing: 4) {
+                        mark(false, c.id)
+                        Text(c.hint).foregroundStyle(.secondary)
+                        if c.command == installTools {
+                            Button("Install…") { Task.detached { run("/usr/bin/xcode-select", ["--install"]) } }
+                        } else if let command = c.command {
+                            HStack {
+                                Text(command).font(.body.monospaced()).textSelection(.enabled)
+                                Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(command, forType: .string) }
                             }
                         }
                     }
                 }
-                if model.checks.contains(where: { !$0.ok }) { Button("Check Again") { Task { await model.check() } } }
-            }
-            Section {
-                row(model.game, error: model.gameError, empty: "The Last Guardian, \(titleID), version \(appVersion)") { model.game = choose(folder: true) ?? model.game }
-            } header: { Text("2. Your game") } footer: {
-                Text("The folder with the decrypted dump of your own copy (eboot.bin, sce_sys). It is only read and has to stay where it is.")
-            }
-            Section {
-                row(model.module, error: model.moduleError, empty: "Optional") { model.module = choose(folder: false) ?? model.module }
-                if model.module != nil { Button("Build Without It") { model.module = nil } }
-            } header: { Text("3. Sound library of your own console: libSceNgs2.sprx") } footer: {
-                Text("Without this file a built-in replacement mixes the sound, and part of the sound is missing.")
             }
             Section {
                 HStack {
                     if model.builder == nil {
-                        Button(model.built ? "Build Again" : "Build") { Task { await model.build() } }.disabled(!model.canBuild)
+                        Button(model.ready ? "Play" : "Set Up and Play") { Task { await model.start() } }
+                            .buttonStyle(.borderedProminent).disabled(!model.canStart)
                     } else {
                         Button("Cancel") { model.cancel() }
                     }
-                    Button("Play") { Task { await model.play() } }.buttonStyle(.borderedProminent).disabled(!model.canPlay)
                     Spacer()
                     Button("Show Files and Logs") { NSWorkspace.shared.open(support) }.disabled(!FileManager.default.fileExists(atPath: support.path))
                 }
                 if model.builder != nil { ProgressView(value: model.progress) }
                 if !model.status.isEmpty { Text(model.status).foregroundStyle(model.failed ? .red : .primary).textSelection(.enabled) }
-            } header: { Text("4. Build and play") } footer: {
+            } footer: {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("The build takes some minutes and is needed once. In the first minutes of play, and in every new place, the picture stutters while shaders are compiled for the first time.")
+                    Text("The first time, the app builds the game. That takes some minutes, then the game starts. In the first minutes of play, and in every new place, the picture stutters while shaders are compiled for the first time.")
                     Text("The finished game contains the game's code. It is for your own use: do not share it.").bold()
                     Text("Not affiliated with, endorsed by or supported by Sony Interactive Entertainment. Free software under the GNU GPL; source, licences and version are in the app's Resources folder.")
                 }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 620, height: 760)
+        .frame(width: 620, height: 640)
+        .dropDestination(for: URL.self) { picked, _ in
+            Task { await model.add(picked) }
+            return true
+        }
     }
 
     func mark(_ ok: Bool, _ text: String) -> some View {
         Label { Text(text) } icon: { Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(ok ? .green : .red) }
     }
 
-    func row(_ url: URL?, error: String?, empty: String, pick: @escaping () -> Void) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                if let url { mark(error == nil, url.path) } else { Text(empty).foregroundStyle(.secondary) }
-                if let error { Text(error).foregroundStyle(.red) }
-            }
-            Spacer()
-            Button("Choose…", action: pick).disabled(model.builder != nil || model.player != nil)
-        }
-    }
-
-    func choose(folder: Bool) -> URL? {
+    func choose() {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = folder
-        panel.canChooseFiles = !folder
-        return panel.runModal() == .OK ? panel.url : nil
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { Task { await model.add(panel.urls) } }
     }
 }
 
@@ -343,7 +389,12 @@ struct ContentView: View {
     var body: some Scene {
         Window("Filakismenos", id: "main") {
             ContentView(model: model)
-                .task { await model.check() }
+                .task {
+                    repeat {
+                        await model.check()
+                        try? await Task.sleep(for: .seconds(5))
+                    } while !model.macFits && !Task.isCancelled
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     // ps4-recomp stops its compilers before it ends
                     if let builder = model.builder, builder.isRunning {
