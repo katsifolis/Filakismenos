@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -163,6 +164,14 @@ type LoadedELF struct {
 	Seg0Size uint64
 }
 
+// ErrCutOff is the error for a file that ends before the code or data its headers announce.
+var ErrCutOff = errors.New("the file is cut off, copy it again")
+
+// cutOff reports whether size bytes at off reach past the end of data.
+func cutOff(data []byte, off, size uint64) bool {
+	return size > 0 && (off > uint64(len(data)) || size > uint64(len(data))-off)
+}
+
 // LoadELF reads and parses a 64-bit ELF binary. PS4 SELF/FSELF containers are unwrapped first.
 func LoadELF(path string) (*LoadedELF, error) {
 	data, err := ReadELFImage(path)
@@ -227,7 +236,10 @@ func LoadELFBytes(data []byte) (*LoadedELF, error) {
 	var pending []pendingSeg
 
 	for _, prog := range file.Progs {
-		if prog.Type == PT_SCE_DYNLIBDATA && prog.Filesz > 0 && prog.Off+prog.Filesz <= uint64(len(data)) {
+		if prog.Type == PT_SCE_DYNLIBDATA && prog.Filesz > 0 {
+			if cutOff(data, prog.Off, prog.Filesz) {
+				return nil, ErrCutOff
+			}
 			loaded.DynlibData = data[prog.Off : prog.Off+prog.Filesz]
 		}
 		if prog.Type == PT_SCE_PROCPARAM {
@@ -243,15 +255,10 @@ func LoadELFBytes(data []byte) (*LoadedELF, error) {
 		if !isMappedProg(prog.Type) || prog.Memsz == 0 {
 			continue
 		}
-		fsz := prog.Filesz
-		if prog.Off+fsz > uint64(len(data)) {
-			if prog.Off >= uint64(len(data)) {
-				fsz = 0
-			} else {
-				fsz = uint64(len(data)) - prog.Off
-			}
+		if cutOff(data, prog.Off, prog.Filesz) {
+			return nil, ErrCutOff
 		}
-		pending = append(pending, pendingSeg{prog: prog, off: prog.Off, fsz: fsz})
+		pending = append(pending, pendingSeg{prog: prog, off: prog.Off, fsz: prog.Filesz})
 		if prog.Vaddr < loaded.MinVAddr {
 			loaded.MinVAddr = prog.Vaddr
 		}
@@ -358,6 +365,12 @@ func LoadELFBytes(data []byte) (*LoadedELF, error) {
 
 func isMappedProg(t elf.ProgType) bool {
 	return t == elf.PT_LOAD || t == PT_SCE_RELRO
+}
+
+// isNeededProg reports whether the loader needs the file data of a program header of type t. That of
+// others, for example the comment, may be missing from a valid file.
+func isNeededProg(t elf.ProgType) bool {
+	return isMappedProg(t) || t == PT_SCE_DYNLIBDATA
 }
 
 func addSymbol(loaded *LoadedELF, sym Symbol) {

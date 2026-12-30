@@ -41,6 +41,7 @@ func (e selfEntry) segmentIndex() uint64 {
 
 // ExtractELFFromSELF reconstructs a loadable ELF image from a PS4 SELF/FSELF
 // container using the SELF entry table and embedded ELF program headers.
+// It returns ErrCutOff if the container ends before the data of a segment the loader needs.
 func ExtractELFFromSELF(data []byte) ([]byte, error) {
 	if !IsSELF(data) {
 		return data, nil
@@ -164,7 +165,11 @@ func ExtractELFFromSELF(data []byte) ([]byte, error) {
 			if ph.offset+n > outSize {
 				n = outSize - ph.offset
 			}
-			src := findSELFSegment(data, entries, ph.index, ph.filesz)
+			needed := isNeededProg(elf.ProgType(ph.typ))
+			src, cut := findSELFSegment(data, entries, ph.index, ph.filesz)
+			if cut && needed {
+				return nil, ErrCutOff
+			}
 			if pass == 0 {
 				if src == nil {
 					continue
@@ -172,6 +177,9 @@ func ExtractELFFromSELF(data []byte) ([]byte, error) {
 			} else {
 				if src != nil || isCovered(ph.offset, ph.offset+n) {
 					continue
+				}
+				if needed && cutOff(data, uint64(elfOff)+ph.offset, n) {
+					return nil, ErrCutOff
 				}
 				srcOff := elfOff + int(ph.offset)
 				if srcOff >= 0 && srcOff < len(data) {
@@ -206,23 +214,22 @@ func ExtractELFFromSELF(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-func findSELFSegment(data []byte, entries []selfEntry, phdrIndex int, filesz uint64) []byte {
+// findSELFSegment returns what data holds of the segment, nil if nothing, and whether data ends before
+// the end of the segment.
+func findSELFSegment(data []byte, entries []selfEntry, phdrIndex int, filesz uint64) (seg []byte, cut bool) {
 	for _, e := range entries {
 		if !e.hasBlocks() || int(e.segmentIndex()) != phdrIndex {
 			continue
 		}
-		if e.Offset >= uint64(len(data)) || e.FileSize == 0 {
+		size := e.FileSize
+		if filesz > 0 && size > filesz {
+			size = filesz
+		}
+		cut = cutOff(data, e.Offset, size)
+		if e.Offset >= uint64(len(data)) || size == 0 {
 			continue
 		}
-		end := e.Offset + e.FileSize
-		if end > uint64(len(data)) {
-			end = uint64(len(data))
-		}
-		seg := data[e.Offset:end]
-		if filesz > 0 && uint64(len(seg)) > filesz {
-			seg = seg[:filesz]
-		}
-		return seg
+		return data[e.Offset:min(e.Offset+size, uint64(len(data)))], cut
 	}
-	return nil
+	return nil, cut
 }

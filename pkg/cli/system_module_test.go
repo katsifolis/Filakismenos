@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,5 +102,30 @@ func TestSystemModuleReplacesHostShims(t *testing.T) {
 	cfg.SystemModules = []string{filepath.Join(t.TempDir(), "missing.sprx")}
 	if _, err := loadCompanionModules(cfg, main); err == nil {
 		t.Error("a missing system module must stop the build")
+	}
+}
+
+// A library of the game that is cut off stops the build; it is not left out.
+func TestCutOffModuleStopsBuild(t *testing.T) {
+	file, err := os.ReadFile(systemModuleFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{AppDir: t.TempDir()}
+	path := filepath.Join(cfg.AppDir, "libExample.prx")
+	for _, size := range []int{len(file), len(file) - 0xb1} { // the linking data ends 0xb0 before the end
+		if err := os.WriteFile(path, file[:size], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		main := &elfloader.LoadedELF{
+			MemoryImage:  make([]byte, 0x2000),
+			MaxVAddr:     0x2000,
+			SymbolByAddr: map[uint64]elfloader.Symbol{},
+			SymbolByName: map[string]elfloader.Symbol{},
+		}
+		modules, err := loadCompanionModules(cfg, main)
+		if whole := size == len(file); whole && (err != nil || len(modules) != 1) || !whole && !errors.Is(err, elfloader.ErrCutOff) {
+			t.Errorf("%d of %d bytes: %d modules, %v", size, len(file), len(modules), err)
+		}
 	}
 }

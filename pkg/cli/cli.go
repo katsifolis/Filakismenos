@@ -380,7 +380,7 @@ func Execute(args []string) (err error) {
 			switch {
 			case errors.Is(err, errBuildCancelled):
 				code = "cancelled"
-			case errors.Is(err, fs.ErrNotExist):
+			case errors.Is(err, fs.ErrNotExist), errors.Is(err, elfloader.ErrCutOff):
 				code = "bad_input"
 			}
 			_ = ev.Error(code, err.Error()) // the build error itself is returned either way
@@ -1273,8 +1273,8 @@ func loadCompanionModules(cfg *Config, main *elfloader.LoadedELF) ([]emitter.Gue
 	for _, ref := range refs {
 		mod, err := elfloader.LoadELF(ref.Path)
 		if err != nil {
-			if ref.System {
-				return nil, fmt.Errorf("failed to load system module %s: %w", ref.Path, err)
+			if ref.System || errors.Is(err, elfloader.ErrCutOff) {
+				return nil, fmt.Errorf("failed to load module %s: %w", ref.Path, err)
 			}
 			logf("             Skipping module %s: %v\n", filepath.Base(ref.Path), err)
 			continue
