@@ -16,6 +16,7 @@
 #include "ps4_present_queue.h"
 #include "ps4_present_stats.h"
 #include "ps4_screenshot_cadence.h"
+#include "ps4_sfo.h"
 #include "ps4_title_stats.h"
 #include "ps4_vblank_clock.h"
 #include "ps4_window_place.h"
@@ -259,7 +260,15 @@ static int metal_screen_init_main(int width, int height, const char *title) {
                                                styleMask:styleMask
                                                  backing:NSBackingStoreBuffered
                                                    defer:NO];
-        NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"PS4Recomp - Display";
+        // The window carries the name of the game (param.sfo), without its trademark sign.
+        char game[256] = "";
+        Ps4SfoContext sfo = {0};
+        if (ps4_sfo_find_and_load(&sfo)) {
+            ps4_sfo_get_string(&sfo, "TITLE", game, sizeof(game));
+            ps4_sfo_free(&sfo);
+        }
+        NSString *titleStr = [[NSString stringWithUTF8String:game] stringByReplacingOccurrencesOfString:@"\u2122" withString:@""];
+        if (!titleStr.length) titleStr = title ? [NSString stringWithUTF8String:title] : @"PS4Recomp - Display";
         g_window_title = [titleStr copy];
         [g_window setTitle:titleStr];
         g_window.restorable = NO; // no remembered place from an earlier run
@@ -2064,6 +2073,9 @@ static void metal_screen_pump_events_main(void) {
                     metal_screen_open_settings();
                     continue;
                 }
+                // The menu of the system Metal HUD (MTL_HUD_ENABLED=1) has shortcuts without Cmd: Shift+F9 hides
+                // and shows the HUD, Shift+F12 opens its settings. No key reaches the menu unless it is asked here.
+                if (!(event.modifierFlags & NSEventModifierFlagCommand) && [NSApp.mainMenu performKeyEquivalent:event]) continue;
                 if (automated_run()) { // the user's keys do not drive it (only its scripts do)
                     if (event.modifierFlags & NSEventModifierFlagCommand) [NSApp sendEvent:event];
                     continue;
