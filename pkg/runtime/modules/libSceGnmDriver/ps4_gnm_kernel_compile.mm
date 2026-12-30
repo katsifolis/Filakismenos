@@ -47,9 +47,6 @@ void Job::Finish(id<MTLLibrary> lib, id<MTLFunction> fn, const std::string& err,
 
 Compiler::Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(), unsigned max_parallel)
     : dev_(dev), make_options_(make_options),
-      queue_(dispatch_queue_create("ps4.gnm.kernel_compile",
-                                   dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,
-                                                                           QOS_CLASS_USER_INTERACTIVE, 0))),
       max_parallel_(max_parallel ? max_parallel : 1) {}
 
 Compiler::~Compiler() {
@@ -83,6 +80,7 @@ std::shared_ptr<Job> Compiler::Start(uint64_t mh, const std::string& msl, bool* 
                 if (it->job == slot) {
                     queued_[kDispatch].push_back(std::move(*it));
                     low.erase(it);
+                    StartQueued();
                     break;
                 }
         }
@@ -100,7 +98,11 @@ std::shared_ptr<Job> Compiler::Start(uint64_t mh, const std::string& msl, bool* 
 
 void Compiler::StartQueued() {
     while (running_ < max_parallel_ && (!queued_[kDispatch].empty() || !queued_[kDraw].empty())) {
-        auto& q = queued_[kDispatch].empty() ? queued_[kDraw] : queued_[kDispatch];
+        const bool draw = queued_[kDispatch].empty();
+        // Keep one slot for a blocking dispatch, except when explicitly serialized.
+        if (draw && max_parallel_ > 1 && draws_running_ == max_parallel_ - 1) break;
+        if (draw) draws_running_++;
+        auto& q = draw ? queued_[kDraw] : queued_[kDispatch];
         Queued item = std::move(q.front());
         q.pop_front();
         running_++;
@@ -108,13 +110,16 @@ void Compiler::StartQueued() {
              running_ > p && !peak_.compare_exchange_weak(p, running_, std::memory_order_relaxed);) {
         }
         auto box = std::make_shared<Queued>(std::move(item));
-        dispatch_async(queue_, ^{
-            Run(std::move(*box));
-        });
+        const auto qos = draw ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE;
+        // Don't inherit the submitting renderer thread's interactive priority for draws.
+        dispatch_async(dispatch_get_global_queue(qos, 0),
+                       dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, qos, 0, ^{
+                           Run(std::move(*box), draw);
+                       }));
     }
 }
 
-void Compiler::Run(Queued q) {
+void Compiler::Run(Queued q, bool draw) {
     @autoreleasepool {
         NSError* e = nil;
         const double t0 = CFAbsoluteTimeGetCurrent();
@@ -154,6 +159,7 @@ void Compiler::Run(Queued q) {
         if (q.on_done) q.on_done(*q.job);
     }
     std::lock_guard<std::mutex> lk(mu_);
+    if (draw) draws_running_--;
     running_--;
     StartQueued();
     // under mu_: the destructor cannot return before this call has released it

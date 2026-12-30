@@ -922,7 +922,26 @@ bool RunSrtProgram(std::span<const u32> program, const u32* user_data, u32* flat
         case SrtOp::CopyImm: {
             const u32 src = program[pc++];
             const u32 dst = program[pc++];
-            flat_dst[dst] = read32(cur + u64(src) * 4);
+            // PS4Recomp: a sharp is copied by one op per dword: consecutive ones are read at once.
+            // The observer sees the first dword and then the rest, which it joins as it would join
+            // them one by one.
+            u32 n = 1;
+            while (pc + 2 < program.size() && program[pc] == u32(SrtOp::CopyImm) &&
+                   program[pc + 1] == u64(src) + n && program[pc + 2] == u64(dst) + n) {
+                pc += 3;
+                ++n;
+            }
+            const u64 addr = cur + u64(src) * 4;
+            if (n > 1 && SrtRead(read, read_ctx, addr, &flat_dst[dst], u64(n) * 4)) {
+                if (observe) {
+                    observe(observe_ctx, addr, 4);
+                    observe(observe_ctx, addr + 4, u64(n - 1) * 4);
+                }
+                break;
+            }
+            for (u32 i = 0; i < n; ++i) { // a part may be readable
+                flat_dst[dst + i] = read32(addr + u64(i) * 4);
+            }
             break;
         }
         case SrtOp::CopyDyn: {

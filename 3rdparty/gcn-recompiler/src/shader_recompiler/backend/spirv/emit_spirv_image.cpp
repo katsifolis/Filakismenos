@@ -50,6 +50,30 @@ static Id FixImageCoords(EmitContext& ctx, Id coords, AmdGpu::ImageType image_ty
     }
 }
 
+// PS4Recomp: the direction and cube of a GCN cube sample (ImageResource::is_cube): s and t in [1, 2]
+// on the face (V_CUBESC/V_CUBETC / V_CUBEMA + 1.5) and face + 8 * cube, rounded to nearest even.
+static Id CubeCoords(EmitContext& ctx, Id coords) {
+    const Id f32 = ctx.F32[1];
+    const Id one = ctx.ConstF32(1.f), minus_one = ctx.ConstF32(-1.f);
+    const Id u = ctx.OpFma(f32, ctx.OpCompositeExtract(f32, coords, 0U), ctx.ConstF32(2.f), ctx.ConstF32(-3.f));
+    const Id v = ctx.OpFma(f32, ctx.OpCompositeExtract(f32, coords, 1U), ctx.ConstF32(-2.f), ctx.ConstF32(3.f));
+    const Id id = ctx.OpRoundEven(f32, ctx.OpCompositeExtract(f32, coords, 2U));
+    const Id cube = ctx.OpFloor(f32, ctx.OpFMul(f32, id, ctx.ConstF32(0.125f)));
+    const Id face = ctx.OpFma(f32, cube, ctx.ConstF32(-8.f), id);
+    // faces +x -x +y -y +z -z
+    const Id half = ctx.OpFMul(f32, face, ctx.ConstF32(0.5f));
+    const Id axis = ctx.OpFloor(f32, half);
+    const Id sign = ctx.OpSelect(f32, ctx.OpFOrdEqual(ctx.U1[1], axis, half), one, minus_one);
+    const Id is_x = ctx.OpFOrdEqual(ctx.U1[1], axis, ctx.f32_zero_value);
+    const Id is_y = ctx.OpFOrdEqual(ctx.U1[1], axis, one);
+    const Id su = ctx.OpFMul(f32, sign, u);
+    const Id x = ctx.OpSelect(f32, is_x, sign, ctx.OpSelect(f32, is_y, u, su));
+    const Id y = ctx.OpSelect(f32, is_y, sign, v);
+    const Id z = ctx.OpSelect(f32, is_x, ctx.OpFNegate(f32, su),
+                              ctx.OpSelect(f32, is_y, ctx.OpFNegate(f32, ctx.OpFMul(f32, sign, v)), sign));
+    return ctx.OpCompositeConstruct(ctx.F32[4], x, y, z, cube);
+}
+
 template <bool is_float>
 static Id PadImageOperand(EmitContext& ctx, Id operand, AmdGpu::ImageType image_type) {
     if (image_type == AmdGpu::ImageType::Color1D || image_type == AmdGpu::ImageType::Color1DArray) {
@@ -151,7 +175,8 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-    const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+    const Id fixed_coords = texture.is_cube ? CubeCoords(ctx, coords)
+                                              : FixImageCoords<true>(ctx, coords, texture.view_type);
     ImageOperands operands;
     operands.Add(spv::ImageOperandsMask::Bias, bias);
     operands.AddOffset(ctx, texture.view_type, offset);
@@ -168,7 +193,8 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
         const Id result_type = texture.data_types->Get(4);
         const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
         const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
-        const Id fixed_coords = FixImageCoords<true>(ctx, coords, texture.view_type);
+        const Id fixed_coords = texture.is_cube ? CubeCoords(ctx, coords)
+                                                  : FixImageCoords<true>(ctx, coords, texture.view_type);
         ImageOperands operands;
         operands.Add(spv::ImageOperandsMask::Lod, lod);
         operands.AddOffset(ctx, texture.view_type, offset);
@@ -281,8 +307,17 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
         case AmdGpu::ImageType::Color2DMsaaArray: // PS4Recomp (FIX 38): no mips to query
             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), zero);
-        case AmdGpu::ImageType::Color2DArray:
         case AmdGpu::ImageType::Cube:
+            if (texture.is_cube) { // the faces, as of the 2D array
+                const auto size = query(ctx.U32[3]);
+                return ctx.OpCompositeConstruct(
+                    ctx.U32[4], ctx.OpCompositeExtract(ctx.U32[1], size, 0U),
+                    ctx.OpCompositeExtract(ctx.U32[1], size, 1U),
+                    ctx.OpIMul(ctx.U32[1], ctx.OpCompositeExtract(ctx.U32[1], size, 2U), ctx.ConstU32(6u)),
+                    mips());
+            }
+            [[fallthrough]];
+        case AmdGpu::ImageType::Color2DArray:
         case AmdGpu::ImageType::Color3D:
             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), mips());
         default:

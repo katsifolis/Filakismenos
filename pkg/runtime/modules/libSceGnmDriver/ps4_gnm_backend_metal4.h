@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "ps4_gnm_backend.h"
+#include "ps4_gnm_command_thread.h"
+#include "ps4_gnm_encoder_times.h"
 #include "ps4_gnm_residency.h"
 
 namespace ps4gnm {
@@ -38,6 +40,12 @@ public:
     uint32_t Caps() const override { return kMetal4BackendCaps; }
     bool Init(id<MTLDevice> dev, std::string* why) override;
     id<MTLDevice> Device() const override { return dev_; }
+    void PrintEncoderTimes(uint64_t frames) override {
+        if (times_) times_->Print(frames, shader_times_);
+    }
+    void ProfileNextDispatch(uint64_t addr) override {
+        if (shader_times_) Cur().shader = addr;
+    }
     id<MTLCommandQueue> SideQueue() const override { return side_queue_; }
 
     void BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_status) override;
@@ -187,20 +195,35 @@ private:
         // it until the seq of its removal completed.
         std::vector<id> keep;
     };
+    struct Timings {
+        id<MTL4CounterHeap> heap;
+        EncoderTimes::Cmd cmd;
+    };
+    std::unique_ptr<EncoderTimes> times_;
+    bool shader_times_ = false;
+    double ns_per_tick_ = 0;
     // One command buffer being recorded and its open encoder. (Not named Target: the Target()
     // method would hide it.)
     struct TargetState {
+        std::shared_ptr<Timings> timing;
+        uint64_t shader = 0;
         id<MTL4CommandBuffer> cb = nil; // open (between beginCommandBuffer and the commit)
+        NSString* label = nil;          // cb's
         Part part;
-        id<MTL4RenderCommandEncoder> renc = nil;
-        id<MTL4ComputeCommandEncoder> cenc = nil;
+        bool renc = false, cenc = false; // the open encoder's kind (the object: enc_)
         bool work = false; // an encoder was opened since the part began
         bool serial = false; // the open compute encoder orders its dispatches (BeginCompute(true))
-        bool copied = false, dispatched = false; // since the open compute encoder's last barrier
+        bool barrier_due = false; // a copy or explicit ordering request precedes the next command
+        bool dispatched = false;  // a dispatch ran since the last barrier
         id<MTL4ArgumentTable> table[3] = {}; // GnmStage order
         uint64_t base[3][31] = {};           // gpuAddress bound at each buffer slot (BindBufferOffset)
         // QueueSignal after work not committed yet: issued right after this part's commit
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> signals;
+    };
+    // The encoder objects of a target. Only Do's closures touch them (Timestamp too: no thread then).
+    struct Encoders {
+        id<MTL4RenderCommandEncoder> renc = nil;
+        id<MTL4ComputeCommandEncoder> cenc = nil;
     };
     struct SeqRec { // the commits of one seq (a group of parts on one queue) and their feedback
         uint64_t seq = 0; // known once final
@@ -211,7 +234,28 @@ private:
         GnmCompletionFn fn = nullptr;
         void* ctx = nullptr;
     };
+    void Timestamp(TargetState& x, bool end, const char* fallback = nullptr);
+    void Resolve(const Timings& t);
     TargetState& Cur() { return t_[(int)cur_]; }
+    Encoders& EncOf(const TargetState& x) { return enc_[&x - t_]; }
+    // PS4_GNM_METAL_THREAD=1: every call on a command buffer, an encoder, an argument table or a
+    // command queue is made on a thread of its own, in the order of the Do calls; without it, Do runs
+    // the call at once. Everything the renderer can see (which encoder is open, serials, seqs, parts,
+    // residency, the bytes arena, where barriers go) is decided before the call is recorded, so both
+    // ways make the same Metal calls in the same order. What a closure captures must live until it
+    // runs: values, strong references, or objects the open seq keeps until it completed (Keep, busy_).
+    // Do's last call before anything can wait for the GPU is followed by Kick.
+    template <class F>
+    void Do(F&& f) {
+        if (thread_) thread_->Push(std::forward<F>(f));
+        else f();
+    }
+    void Kick() {
+        if (thread_) thread_->Kick();
+    }
+    std::unique_ptr<GnmCommandThread> thread_;
+    // The thread commits to the queues while the encoder changes the residency sets the queues use.
+    std::mutex sets_mu_;
     // keeps t alive until the open part's seq completed (Part::keep); a repeat of the last one is skipped
     static void Keep(TargetState& x, __unsafe_unretained id<MTLTexture> t) {
         if (t && (x.part.keep.empty() || x.part.keep.back() != t)) x.part.keep.push_back(t);
@@ -241,6 +285,8 @@ private:
         std::vector<size_t> busy_at;    // its parts in busy_ (absolute positions, busy_popped_ based)
         std::vector<Chunk> chunks;      // bytes chunks it filled
         Chunk chunk;                    // the bytes chunk being filled
+        uint8_t* chunk_mem = nullptr;   // chunk.buf's contents and gpuAddress, which never change
+        uint64_t chunk_addr = 0;
         size_t chunk_used = 0;
         bool chunk_dirty = false;       // chunk used by this seq
     };
@@ -256,9 +302,11 @@ private:
     void OnFeedback(uint64_t gid, id<MTL4CommitFeedback> fb);
     void BeforeWork();                    // a split for signals waiting on the current target
     void AfterDispatch(TargetState& x);   // the barrier after a dispatch of a serial encoder
-    void BeforeDispatch(TargetState& x);  // a barrier if a copy ran since the last one
+    void BeforeDispatch(TargetState& x);  // a barrier after a copy or explicit ordering request
     void BeforeCopy(TargetState& x);      // a barrier if anything ran since the last one
     void EncoderBarrier(TargetState& x);
+    bool OpenCompute(TargetState& x);     // false: no encoder
+    void BindAddress(TargetState& x, GnmStage st, uint32_t slot, uint64_t address);
     static void OpBuffer(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLBuffer> buf, uint64_t off);
     static void OpBufferOffset(GnmBackend* b, GnmStage st, uint32_t slot, uint64_t off);
     static void OpBytes(GnmBackend* b, GnmStage st, uint32_t slot, const void* p, size_t n);
@@ -278,6 +326,7 @@ private:
     dispatch_queue_t feedback_q_ = nullptr;
     GnmResidency res_;
     TargetState t_[3];
+    Encoders enc_[3];
     GnmCmdTarget cur_ = GnmCmdTarget::Main;
     uint64_t last_seq_ = 0; // the last seq committed, on either queue (encoder thread)
     // the lowest seq work recorded now can get (CheckResident)

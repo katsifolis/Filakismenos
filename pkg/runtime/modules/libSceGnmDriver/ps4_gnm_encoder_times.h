@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PS4Recomp - GPU time per encoder label (PS4_GNM_ENCODER_TIMES=1, debug, Metal 3). Timestamps are
-// sampled at encoder boundaries only: no extra command buffers, waits or readbacks. With
-// PS4_GNM_LABELS=1 every dispatch and render pass is an encoder of its own.
+// PS4Recomp - PS4_GNM_ENCODER_TIMES=1 samples encoder boundaries without extra commits or waits.
+// Render targets are labeled automatically. PS4_GNM_LABELS=1 also isolates guest compute dispatches,
+// which changes batching and can substantially increase GPU time.
 #pragma once
 
 #import <Metal/Metal.h>
@@ -64,7 +64,8 @@ public:
     // After the command buffer's work completed (any thread).
     void Finish(const std::shared_ptr<Cmd>& c);
     // A line per label with its mean over `frames` frames, the most expensive first; then starts over.
-    void Print(uint64_t frames);
+    void Print(uint64_t frames, bool shaders = false);
+    void Record(const Cmd& c, const std::vector<Span>& spans, size_t timed, double ns_per_tick, bool shaders = false);
     double TotalNs() {
         std::lock_guard<std::mutex> lk(mu_);
         double ns = 0;
@@ -168,18 +169,26 @@ inline void EncoderTimes::Finish(const std::shared_ptr<Cmd>& c) {
             if (a && b && a != MTLCounterErrorValue && b != MTLCounterErrorValue) spans.push_back({a, b, (uint32_t)i});
         }
     }
+    Record(*c, spans, timed, 1.0);
+}
+
+inline void EncoderTimes::Record(const Cmd& c, const std::vector<Span>& spans, size_t timed, double ns_per_tick, bool shaders) {
     const std::vector<double> share = Share(spans, timed);
     std::lock_guard<std::mutex> lk(mu_);
     for (size_t i = 0; i < timed; ++i) {
-        Sum& s = sums_[c->labels[i]];
-        s.ns += share[i];
+        if (shaders && !share[i]) {
+            ++untimed_;
+            continue;
+        }
+        Sum& s = sums_[c.labels[i]];
+        s.ns += share[i] * ns_per_tick;
         s.n++;
     }
-    untimed_ += n - timed;
-    if (c->samples) free_.push_back(c->samples);
+    untimed_ += c.labels.size() - timed;
+    if (c.samples) free_.push_back(c.samples);
 }
 
-inline void EncoderTimes::Print(uint64_t frames) {
+inline void EncoderTimes::Print(uint64_t frames, bool shaders) {
     std::vector<std::pair<std::string, Sum>> v;
     uint64_t untimed;
     {
@@ -192,6 +201,14 @@ inline void EncoderTimes::Print(uint64_t frames) {
     std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
     double all = 0;
     for (const auto& s : v) all += s.second.ns;
+    if (shaders) {
+        fprintf(stderr, "[gnm-cs] %llu presents, %.3f ms/frame, %zu shaders, %llu untimed dispatches\n",
+                (unsigned long long)frames, all / 1e6 / frames, v.size(), (unsigned long long)untimed);
+        for (const auto& [label, s] : v)
+            fprintf(stderr, "[gnm-cs] %8.4f ms/frame %7.2f calls/frame %9.3f us/call %s\n",
+                    s.ns / 1e6 / frames, (double)s.n / frames, s.ns / 1e3 / s.n, label.c_str());
+        return;
+    }
     fprintf(stderr, "[gnm-gpu] encoder times: %.2f ms per frame, %zu labels, %.2f encoders per frame not timed\n",
             all / 1e6 / frames, v.size(), (double)untimed / frames);
     for (size_t i = 0; i < std::min<size_t>(v.size(), 50); ++i)

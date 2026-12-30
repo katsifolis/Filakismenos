@@ -23,9 +23,9 @@ import (
 // (string instructions, stack operations, x87 environment and control word, instruction
 // sequences).
 //
-// Both sides map the window at the same fixed address, so guest addresses are host addresses
-// (the lifted side runs with x28, the memory base, at 0). The lifted side's FS base (x27)
-// points at a TCB whose +0x70 slot holds a fresh GuestContext (x87 stack empty, FCW 0x37f,
+// The native side maps the window at its guest address, the lifted side execBias above it and runs
+// with x28, the memory base, at execBias: an access that leaves the base out faults. The lifted
+// side's FS base (x27) points at a TCB whose +0x70 slot holds a fresh GuestContext (x87 stack empty, FCW 0x37f,
 // MXCSR 0x1f80), the native side starts after FNINIT with MXCSR 0x1f80. The direction flag is
 // an input (bit 10 of the initial RFLAGS: POPFQ on the native side, GuestContext.df on the lifted
 // side) and an output compared on every case; the native side clears it before returning to C.
@@ -37,6 +37,7 @@ const (
 	execTcb     = execMemBase + 0x3000
 	execMapSize = 0x4000
 	execRSP     = execMemBase + 0x1800 // default RSP
+	execBias    = 0x1000000000         // memory base of the lifted side
 )
 
 // x86 RFLAGS bits.
@@ -102,6 +103,16 @@ func liftSeq(t *testing.T, l *Arm64Lifter, c execCase, pc uint64) ([]string, *di
 	t.Helper()
 	fn := &disasm.Function{EntryAddr: pc, EndAddr: pc + 0x100,
 		Blocks: map[uint64]*disasm.BasicBlock{pc: {StartAddr: pc}}, BlockOrder: []uint64{pc}}
+	for _, h := range c.code {
+		b, _ := hex.DecodeString(h)
+		if inst, err := disasm.Decode(b); err == nil {
+			for _, a := range inst.Args {
+				if r, ok := a.(x86asm.Reg); ok && r >= x86asm.Y0 && r <= x86asm.Y15 {
+					fn.UsesYmm = true // as the disassembler sets it, from the whole function
+				}
+			}
+		}
+	}
 	var out []string
 	for i, h := range c.code {
 		b, err := hex.DecodeString(h)
@@ -209,6 +220,7 @@ func runExec(t *testing.T, cases []execCase, want []map[int][]byte) {
 	native.WriteString(".intel_syntax noprefix\n.text\n")
 	data.WriteString("#include <stdint.h>\nstruct init { int off, len; const uint8_t *b; };\n")
 	l := NewArm64Lifter(nil)
+	l.SetOutOfLine(true) // as the emitter lifts
 	for i, c := range cases {
 		pc := uint64(0x10000 + i*0x1000)
 		lines, fn := liftSeq(t, l, c, pc)
@@ -226,7 +238,7 @@ func runExec(t *testing.T, cases []execCase, want []map[int][]byte) {
 		for k, r := range execRegs {
 			fmt.Fprintf(&host, "    ldr %s, [x0, #%d]\n", arm64RegMap[r].X, stRegs+8*k)
 		}
-		fmt.Fprintf(&host, "    ldr x27, [x0, #%d]\n    mov x28, #0\n    ldr x1, [x0, #%d]\n    msr nzcv, x1\n", stTcb, stNzcv)
+		fmt.Fprintf(&host, "    ldr x27, [x0, #%d]\n    mov x28, #0x%x\n    ldr x1, [x0, #%d]\n    msr nzcv, x1\n", stTcb, uint64(execBias), stNzcv)
 		for _, ln := range lines {
 			host.WriteString(ln + "\n")
 		}
@@ -252,6 +264,9 @@ func runExec(t *testing.T, cases []execCase, want []map[int][]byte) {
 		host.WriteString("    ldr x1, [sp, #104]\n    msr fpcr, x1\n" +
 			"    ldp x19, x20, [sp, #16]\n    ldp x21, x22, [sp, #32]\n    ldp x23, x24, [sp, #48]\n" +
 			"    ldp x25, x26, [sp, #64]\n    ldp x27, x28, [sp, #80]\n    ldp x29, x30, [sp], #128\n    ret\n")
+		for _, ln := range l.TakeSlowPaths() {
+			host.WriteString(ln + "\n")
+		}
 
 		// Native function: rdi = state.
 		fmt.Fprintf(&native, ".globl _native_%d\n_native_%d:\n", i, i)
@@ -317,6 +332,10 @@ func runExec(t *testing.T, cases []execCase, want []map[int][]byte) {
 		for i := 0; i < n; i++ {
 			fmt.Fprintf(&d, "%s_%d, ", prefix, i)
 		}
+		window := uint64(execMemBase)
+		if lifted {
+			window += execBias
+		}
 		fmt.Fprintf(&d, `};
 int main(int argc, char **argv) {
     uint8_t *m = mmap((void *)0x%xULL, 0x%x, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
@@ -327,15 +346,15 @@ int main(int argc, char **argv) {
         if (fread(st, sizeof st, 1, in) != 1) return 2;
         memset(m, 0, 0x%x);
         for (const struct init *p = inits[i]; p->off >= 0; p++) memcpy(m + p->off, p->b, p->len);
-`, execMemBase, execMapSize, execMemBase, n, stSize, execMapSize)
+`, window, execMapSize, window, n, stSize, execMapSize)
 		if lifted {
 			fmt.Fprintf(&d, `        uint8_t *ctx = m + 0x%x, *tcb = m + 0x%x;
         uint64_t c = (uint64_t)ctx; memcpy(tcb + 0x70, &c, 8);
         uint16_t cw = 0x37f; memcpy(ctx + 0x2e4, &cw, 2);
         uint32_t mx = 0x1f80; memcpy(ctx + 0x2e8, &mx, 4);
-        uint64_t fs = (uint64_t)tcb; memcpy(st + %d, &fs, 8);
+        uint64_t fs = (uint64_t)tcb - 0x%xULL; memcpy(st + %d, &fs, 8);
         uint64_t fl; memcpy(&fl, st + %d, 8); ctx[0x9e] = (uint8_t)(fl >> 10 & 1);
-`, execCtx-execMemBase, execTcb-execMemBase, stTcb, stFlags)
+`, execCtx-execMemBase, execTcb-execMemBase, uint64(execBias), stTcb, stFlags)
 		}
 		d.WriteString(`        fns[i](st);
         fwrite(st, sizeof st, 1, out);

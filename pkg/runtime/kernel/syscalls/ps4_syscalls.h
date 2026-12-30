@@ -78,6 +78,7 @@ void shim_strlen(GuestContext *ctx);
 void shim_strcpy(GuestContext *ctx);
 void shim_strncpy(GuestContext *ctx);
 void shim_strcmp(GuestContext *ctx);
+void shim_sincosf(GuestContext *ctx);
 
 #ifdef __cplusplus
 }

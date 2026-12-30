@@ -65,8 +65,8 @@ class Translator {
 public:
     explicit Translator(Info& info, const RuntimeInfo& runtime_info, const Profile& profile);
 
-    // fall_through: the first instruction of the block a conditional branch falls through to
-    // (nullptr if none); see WqmExecBranch in translate.cpp.
+    // fall_through: the block a conditional branch falls through to (empty if none); see
+    // WqmExecBranch in translate.cpp.
     // A jump table case (Gcn::Block cond Switch): the block branches when SGPR `sgpr` equals
     // `value`. Called after Translate; the block may hold no instructions.
     void EmitSwitchCondition(IR::Block* block, u32 sgpr, u32 value);
@@ -77,7 +77,8 @@ public:
     }
 
     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
-                   std::span<const GcnInst> inst_list, const GcnInst* fall_through = nullptr);
+                   std::span<const GcnInst> inst_list,
+                   std::span<const GcnInst> fall_through = {});
     void TranslateInstruction(const GcnInst& inst);
 
     // Instruction categories

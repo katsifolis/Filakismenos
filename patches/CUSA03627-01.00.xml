@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Last Guardian, CUSA03627, application version 01.00 (shadPS4 patch format).
+  Address = guest address + 0x400000.
+-->
+<Patch>
+  <TitleID>
+    <ID>CUSA03627</ID>
+  </TitleID>
+  <!--
+    Two wait loops of the title poll shared memory without PAUSE, so the runtime cannot tell that
+    they wait (docs/spin-wait-throttle.md) and they keep a host core busy. PAUSE has no
+    architectural effect: the loops still wait for the same condition.
+
+    0xd6d8ea (job worker): a job blocked by a running one goes back to the deferred queue and is
+    taken out again at once. The retry branch now passes through six PAUSEs placed in the
+    alignment padding before 0xd6d940.
+    0x13a69d0 (render kick): waits for ps4render's state to reach 2. PAUSE replaces an iteration
+    counter on the stack that nothing reads.
+  -->
+  <Metadata Title="The Last Guardian" Name="PAUSE in busy-wait loops" Author="PS4Recomp" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x0116d8ea" Value="7445"/>
+      <Line Type="bytes" Address="0x0116d931" Value="f390f390f390f390f390f390ebe090"/>
+      <Line Type="bytes" Address="0x017a69d0" Value="f39090"/>
+    </PatchList>
+  </Metadata>
+</Patch>

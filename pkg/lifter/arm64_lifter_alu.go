@@ -2,6 +2,7 @@ package lifter
 
 import (
 	"fmt"
+	"math/bits"
 	"strings"
 
 	"golang.org/x/arch/x86/x86asm"
@@ -86,6 +87,9 @@ func (l *Arm64Lifter) liftMov(inst disasm.Instruction, nextPC uint64, lines []st
 		// Mem <- Imm
 		if imm, okImm := src.(x86asm.Imm); okImm {
 			sz := defMemSz(inst)
+			if imm == 0 {
+				return append(lines, writeMemFrom(mem, nextPC, sz, "xzr", "wzr")...), nil
+			}
 			if sz == 8 {
 				lines = append(lines, loadImm64("x17", uint64(imm))...)
 			} else {
@@ -334,6 +338,33 @@ func arithOperand(arg x86asm.Arg, size int, nextPC uint64, xT, wT string, immOK 
 	return nil, "", false
 }
 
+// isBitmaskImm reports whether the low size (4 or 8) bytes of val are a logical immediate of ARM64:
+// a pattern of 2, 4, 8, 16, 32 or 64 bits, repeated, with one run of ones (possibly rotated).
+func isBitmaskImm(val uint64, size int) bool {
+	if size == 4 {
+		val = val&0xffffffff | val<<32
+	}
+	if val == 0 || val == ^uint64(0) {
+		return false
+	}
+	n := 64
+	for n > 2 && val&(1<<(n/2)-1) == val>>(n/2)&(1<<(n/2)-1) {
+		n /= 2
+	}
+	// One run of ones has two edges in the pattern read as a ring.
+	mask := ^uint64(0) >> (64 - n)
+	p := val & mask
+	return bits.OnesCount64(p^(p>>1|p<<(n-1)&mask)) == 2
+}
+
+// bitmaskImm formats the low size bytes of val as an immediate operand.
+func bitmaskImm(val uint64, size int) string {
+	if size == 4 {
+		val &= 0xffffffff
+	}
+	return "#0x" + hexStr(val)
+}
+
 // liftArith lowers ADD, SUB, AND, OR, XOR, CMP and TEST with x86 flags for every operand size.
 // 8/16-bit add/sub/cmp run on top-aligned operands (value << (32 - size)) so N, Z, C and V
 // come from the narrow result. The carry sense afterwards is carryAdd for ADD, carrySub for
@@ -398,6 +429,9 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 	if !ok {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported alu src")...)
 		return lines, nil
+	}
+	if imm, isImm := src.(x86asm.Imm); isImm && !isAddSub && size >= 4 && isBitmaskImm(uint64(imm), size) {
+		rb, b = nil, bitmaskImm(uint64(imm), size) // AND, ORR, EOR and ANDS take it directly
 	}
 	lines = append(lines, rb...)
 

@@ -72,6 +72,7 @@ void ps4_texcache_policy_init(ps4_texcache_policy *p, const ps4_gpumem_policy *g
         p->budget = b;
     }
     p->low_water = p->budget == UINT64_MAX ? UINT64_MAX : p->budget / 10 * 9;
+    p->max_count = mb_zero ? UINT64_MAX : 4096;
     uint64_t keep = keep_ms ? parse_u64(keep_ms) : 2000;
     if (!keep) keep = 2000;
     if (keep < 100) keep = 100;
@@ -79,8 +80,8 @@ void ps4_texcache_policy_init(ps4_texcache_policy *p, const ps4_gpumem_policy *g
     p->press_ns = gp->press_ns < 1000000000ull ? 1000000000ull : gp->press_ns;
 }
 
-int ps4_texcache_evict_due(const ps4_texcache_policy *p, uint64_t sampled_bytes, int gpu_over) {
-    return gpu_over || sampled_bytes > p->budget;
+int ps4_texcache_evict_due(const ps4_texcache_policy *p, uint64_t sampled_bytes, uint64_t sampled_count, int gpu_over) {
+    return gpu_over || sampled_bytes > p->budget || sampled_count > p->max_count;
 }
 
 static int texcache_lru_cmp(const void *a, const void *b) {
@@ -93,7 +94,7 @@ static int texcache_lru_cmp(const void *a, const void *b) {
 uint64_t ps4_texcache_select(ps4_texcache_item *items, uint64_t n, uint64_t total, const ps4_texcache_policy *p,
                              int gpu_over, uint64_t now_ns, uint64_t completed_seq, uint64_t *freed) {
     *freed = 0;
-    if (!ps4_texcache_evict_due(p, total, gpu_over)) return 0;
+    if (!ps4_texcache_evict_due(p, total, n, gpu_over)) return 0;
     const uint64_t min_age = gpu_over ? p->press_ns : p->keep_ns;
     // candidates to the front
     uint64_t m = 0;
@@ -109,8 +110,11 @@ uint64_t ps4_texcache_select(ps4_texcache_item *items, uint64_t n, uint64_t tota
         (gpu_over && p->low_water != UINT64_MAX) ? p->low_water / 2 : p->low_water;
     const uint64_t max_count = (gpu_over || (p->budget != UINT64_MAX && total > p->budget * 2)) ? UINT64_MAX : 64ull;
     const uint64_t max_bytes = (gpu_over || (p->budget != UINT64_MAX && total > p->budget * 2)) ? UINT64_MAX : (32ull << 20);
+    const int bytes_over = gpu_over || total > p->budget;
+    const uint64_t keep_count = n > p->max_count ? p->max_count / 10 * 9 : UINT64_MAX;
     uint64_t k = 0;
-    while (k < m && *freed < total && total - *freed > target && k < max_count && *freed < max_bytes)
+    while (k < m && k < max_count && *freed < max_bytes &&
+           ((bytes_over && *freed < total && total - *freed > target) || n - k > keep_count))
         *freed += items[k++].bytes;
     return k;
 }
@@ -239,7 +243,8 @@ static uint64_t walk_regions(const void *p, uint64_t len, int *hole,
             break;
         }
         if (addr > cur) *hole = 1; // unmapped gap before this region
-        const mach_vm_address_t a = addr, b = addr + size < end ? addr + size : end;
+        const mach_vm_address_t a = addr > cur ? addr : cur; // the region may begin before cur
+        const mach_vm_address_t b = addr + size < end ? addr + size : end;
         if (info.protection & VM_PROT_READ) {
             if (fn) fn(ctx, a - start, b - a);
             good += b - a;

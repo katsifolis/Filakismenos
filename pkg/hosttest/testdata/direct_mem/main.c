@@ -155,6 +155,11 @@ static void test_query(void) {
     const uint64_t phys = alloc_dmem(MB(1), KB(64));
     CHECK(phys == MB(2));
     const uint64_t va = map_dmem(phys, MB(1));
+    CHECK(!ps4_direct_mem_has_alias(va, 20));
+    const uint64_t alias = map_dmem(phys + KB(16), KB(16));
+    CHECK(ps4_direct_mem_has_alias(alias, 16));
+    CHECK(!ps4_direct_mem_has_alias(va + KB(16) - 16, 16));
+    CHECK(ps4_direct_mem_has_alias(va + KB(16) - 16, 20));
     CHECK(sceKernelVirtualQuery(g_ctx, (void *)(va + KB(48)), 0, &q, sizeof(q)) == 0);
     CHECK(q.isDirectMemory && q.isCommitted && !q.isFlexibleMemory);
     CHECK((uint64_t)q.start == va && (uint64_t)q.end == va + MB(1) && (uint64_t)q.offset == phys);

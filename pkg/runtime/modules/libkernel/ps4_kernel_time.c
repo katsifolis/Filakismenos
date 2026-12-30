@@ -22,6 +22,7 @@
 //    with EINVAL, what FreeBSD's clock_getres returns for an unknown clock.
 //  * sceKernelSleep sleeps seconds * 1e6 microseconds in 64 bits; shadPS4 multiplies in 32 bits.
 #include "ps4_kernel_time.h"
+#include "ps4_core_placement.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -108,7 +109,7 @@ static int sleep_impl(const OrbisKernelTimespec *req, OrbisKernelTimespec *rem, 
     struct timespec request = {.tv_sec = (time_t)req->tv_sec, .tv_nsec = (long)req->tv_nsec};
     struct timespec remain = {0, 0};
     int ret;
-    while ((ret = nanosleep(&request, &remain)) < 0 && errno == EINTR) {
+    while ((ret = ps4_guest_nanosleep(&request, &remain)) < 0 && errno == EINTR) {
         if (interruptible) {
             break;
         }

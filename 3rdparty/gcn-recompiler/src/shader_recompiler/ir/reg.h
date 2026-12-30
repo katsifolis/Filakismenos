@@ -64,6 +64,9 @@ union BufferInstInfo {
     // PS4Recomp: MUBUF/MTBUF ADDR64 (CI): the address args are the 64-bit VGPR address (lo, hi)
     // and soffset; index_enable and voffset_enable are 0 (LowerDynamicBufferAccess)
     BitField<25, 1, u64> addr64;
+    // PS4Recomp: the address is a record of the buffer (BufferRange::record_shift) plus a constant
+    // inside of it (buffer_range_pass.cpp)
+    BitField<26, 1, u64> record;
     BitField<32, 16, u64> pc;
     BitField<48, 16, u64> flatbuf_off_dw;
 };

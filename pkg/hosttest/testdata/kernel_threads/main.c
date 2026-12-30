@@ -92,6 +92,13 @@ void recomp_free_thread_context(GuestContext *ctx) { free(ctx); }
 int32_t sceKernelIsNeoMode(void) {
   return 0;
 } // ps4_kernel_time.c's CPU frequency (unused here)
+// The spin-wait throttle: fires at every g_throttle_every-th call (0: never).
+static int g_throttle_every, g_throttle_calls, g_throttle_sleeps;
+bool recomp_spin_pause_impl(GuestContext *ctx) {
+  (void)ctx;
+  return ++g_throttle_calls, g_throttle_every && g_throttle_calls % g_throttle_every == 0;
+}
+void recomp_spin_pause_sleep(void) { ++g_throttle_sleeps; }
 bool recomp_pc_in_guest_code(uint64_t pc) { return (void)pc, false; }
 bool ps4_fiber_threads_mode(void) { return false; }
 bool ps4_fiber_endpoint_host_thread(const GuestContext *ctx, pthread_t *out) {
@@ -983,6 +990,19 @@ static void test_once(void) {
   puts("PASS once");
 }
 
+// A run of yields goes through the runtime's spin-wait throttle, which sleeps when it fires.
+static void test_yield(void) {
+  g_throttle_every = 4;
+  for (int i = 0; i < 12; i++) {
+    CHECK(CALL(g_proc, i & 1 ? shim_pthread_yield : shim_scePthreadYield, 0) == 0);
+  }
+  CHECK(g_throttle_calls == 12 && g_throttle_sleeps == 3);
+  g_throttle_every = 0; // throttle off: a plain yield
+  CHECK(CALL(g_proc, shim_scePthreadYield, 0) == 0);
+  CHECK(g_throttle_sleeps == 3);
+  puts("PASS yield");
+}
+
 // ---- suspend: suspension stops a thread, user contexts.
 
 static void entry_count(GuestContext *c) {
@@ -1315,6 +1335,8 @@ int main(int argc, char **argv) {
     test_barrier();
   else if (!strcmp(c, "once"))
     test_once();
+  else if (!strcmp(c, "yield"))
+    test_yield();
   else if (!strcmp(c, "suspend"))
     test_suspend();
   else if (!strcmp(c, "signals"))

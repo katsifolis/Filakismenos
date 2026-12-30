@@ -444,6 +444,7 @@ public:
         bool is_integer = false;
         bool is_storage = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        bool is_cube = false; // PS4Recomp: ImageResource::is_cube
     };
 
     enum class PointerType : u32 {
@@ -480,6 +481,9 @@ public:
         // PS4Recomp, misaligned buffers: whole guest dwords (the pushed size is the guest size
         // plus misalign; sizes[B32] counts the bound dwords, which cover the partial last one)
         Id guest_dwords{};
+        // PS4Recomp: the end, in bytes, of the constant addresses that are known to be in range
+        u32 const_bytes = 0;
+        bool is_coherent = false; // PS4Recomp: see DefineBuffer
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
 
         template <class Self>
@@ -504,6 +508,15 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     std::unordered_map<u32, Id> first_to_last_label_map;
+
+    // PS4Recomp: the record located last (LoadBufferRecord) and the label it belongs to
+    struct RecordPointer {
+        u32 handle = ~0u;
+        PointerType alias{};
+        Id base{};
+        Id label{};
+        Id pointer{};
+    } last_record;
 
     size_t flatbuf_index{};
     size_t bda_pagetable_index{};
@@ -562,7 +575,8 @@ private:
                                     bool output, bool loaded = false, bool array = false);
 
     BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
-                           BufferType buffer_type, Id data_type);
+                           BufferType buffer_type, Id data_type,
+                           u32 uniform_bytes); // not 0: a uniform block of that size
 
     Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
     Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);

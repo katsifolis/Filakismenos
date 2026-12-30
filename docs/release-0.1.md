@@ -1,0 +1,44 @@
+# Filakismenos 0.1
+
+Plays your own copy of *The Last Guardian* (PlayStation 4, CUSA03627, version 01.00) as a native app on Apple Silicon Macs: 1920×1080, Metal 4, capped at the game's 30 FPS.
+
+**This download contains no part of the game and no Sony software.** It is a tool that builds the game on your Mac from what you own. You bring:
+
+- the folder with a decrypted dump of your own copy of the game, CUSA03627, version 01.00, without a game update;
+- optional, the decrypted sound library `libSceNgs2.sprx` of your own console. Without it a built-in replacement mixes the sound, and part of the sound is missing.
+
+We do not help with getting either.
+
+## Requirements
+
+- A Mac with Apple Silicon and Metal 4, macOS 26 or later. Tested only on a MacBook Air M4 with 16 GB and macOS 27.
+- The Xcode command line tools 26 or later: `xcode-select --install`
+- [Homebrew](https://brew.sh) with three packages: `brew install ninja freetype ffmpeg`
+- 6 GB of free disk space, besides the game itself: the build takes 1.2 GB, the rest is room for the shader cache.
+
+## Install
+
+1. Open `Filakismenos-0.1.dmg` and drag Filakismenos to Applications.
+2. Open it once. macOS refuses, because the app is not notarized by Apple: that needs a paid developer account, which this project does not have. Click **Done**.
+3. Open **System Settings, Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the message about Filakismenos. Confirm with your password. macOS shows this button for about an hour after step 2. These steps follow the description by Apple and were not tried on many Macs. Apple describes them [here](https://support.apple.com/guide/mac-help/mh40616/mac). Do this only if the file comes from this project's releases page and its SHA-256 is the one given there: `shasum -a 256 Filakismenos-0.1.dmg`
+4. The app shows what is missing on your Mac, with the command for it.
+5. Choose the folder of your game, and the sound library if you have it. Click **Build**. It took 3 minutes on a MacBook Air M4 with 4 compilers at a time, and about 0.8 GB of memory for the largest step.
+6. Click **Play**. The first time, a window asks for the language and other settings. Play with a DualShock 4 or another controller that macOS supports.
+
+The finished game, saves, shader cache and logs are in `~/Library/Application Support/Filakismenos`. The game folder is only read and has to stay where it is. To remove everything, delete that folder and the app.
+
+**Do not share the finished game.** It contains the game's code and is for your own use.
+
+## Known limits
+
+- Not yet played from start to end. Keep copies of your saves (`data/saves` in the folder above).
+- In the first minutes, and in every new place, the picture stutters while shaders are compiled for the first time.
+- On a MacBook Air M4 the heaviest places outdoors can fall below 30 FPS when the Mac is hot. Slower chips have not been tested.
+- Things very close to the camera turn black, for example the boy's clothes. That is the game's own effect.
+- Only this game in this version works with the app.
+
+## Source and licence
+
+Filakismenos is free software, GPL-2.0-or-later, without any warranty. The exact source of this version is the tag [`v0.1`](https://github.com/katsifolis/Filakismenos/tree/v0.1) of this repository with its submodules; the commit is in `SOURCE.txt` in the app's Resources folder. `scripts/make-dmg.sh` builds the disk image. It is a fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp). All other parts and their licences are in [THIRD-PARTY.md](../THIRD-PARTY.md), the licence texts are in the app.
+
+Filakismenos is not affiliated with, endorsed by or supported by Sony Interactive Entertainment. "PlayStation", "PS4" and "The Last Guardian" are trademarks of their owners and are used only to say what the software works with.

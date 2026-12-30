@@ -14,6 +14,13 @@ int main() {
         const auto s = EncoderTimes::Share({{0, 100, 0}, {50, 150, 1}, {200, 300, 2}, {200, 300, 0}, {7, 7, 3}}, 4);
         CHECK(s[0] == 125 && s[1] == 75 && s[2] == 50 && s[3] == 0);
 
+        // Metal 4 counter values are GPU ticks. Convert after sharing overlapping stages.
+        EncoderTimes totals;
+        EncoderTimes::Cmd cmd;
+        cmd.labels = {"render", "compute"};
+        totals.Record(cmd, {{10, 40, 0}, {20, 50, 1}}, 2, 2.5);
+        CHECK(totals.TotalNs() == 100);
+
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || ![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             printf("no stage boundary timestamps: device part skipped\n");

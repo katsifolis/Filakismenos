@@ -203,7 +203,7 @@ func TestRegressBitOps(t *testing.T) {
 	requireInOrder(t, "bextr", l[0], "lsr w0, w0, w1", "cmp w1, #32", "csel w0, wzr, w0, hs")
 
 	l = liftBlock(t, "c4e208f208") // andn ecx, r14d, [rax]
-	requireInOrder(t, "andn", l[0], "add x7, x28, x16", "ldapr w17, [x7]", "bics w21, w17, w14")
+	requireInOrder(t, "andn", l[0], "add x16, x28, x19", "ldapr w17, [x16]", "bics w21, w17, w14")
 
 	l = liftBlock(t, "c4e278f3c9") // blsr eax, ecx: CF = (src == 0)
 	requireInOrder(t, "blsr", l[0], "cmp w0, #0", "cset w2, eq", "tst w1, w1", "rmif x2, #63, #2", "mov w19, w1")
@@ -262,13 +262,14 @@ func TestRegressYmmUpperHalves(t *testing.T) {
 	}
 
 	// In a function with YMM code the other upper halves a lowering uses as scratch are saved
-	// and restored: v30 (YMM14's upper half) for the memory operand of VADDPS, and v16 for legacy
-	// SQRTSS, which must keep XMM0's upper half.
+	// and restored: v30 (YMM14's upper half) for the memory operand of VADDPS, and for the
+	// result of legacy SQRTSS.
 	l = liftBlockIn(t, true, "c5f05883c0000000") // vaddps xmm0, xmm1, [rbx+0xc0]
 	requireInOrder(t, "vaddps in a YMM function", l[0], "str q30, [sp, #-16]!", "ldr q30, [x28, x16]",
 		"fadd v0.4s, v1.4s, v30.4s", "movi v16.16b, #0", "ldr q30, [sp], #16")
 	l = liftBlockIn(t, true, "f30f51c0") // sqrtss xmm0, xmm0
-	requireInOrder(t, "sqrtss in a YMM function", l[0], "str q16, [sp, #-16]!", "fsqrt s16, s16", "ldr q16, [sp], #16")
+	requireInOrder(t, "sqrtss in a YMM function", l[0], "str q30, [sp, #-16]!", "fsqrt s30, s0", "mov v0.s[0], v30.s[0]", "ldr q30, [sp], #16")
+	forbid(t, "sqrtss in a YMM function", l[0], "movi v16.16b, #0")
 	// Without YMM code no upper half is live: nothing is saved.
 	l = liftBlock(t, "c5f05883c0000000")
 	forbid(t, "vaddps outside a YMM function", l[0], "str q30, [sp, #-16]!")
@@ -280,11 +281,11 @@ func TestRegressYmmUpperHalves(t *testing.T) {
 // destination register (writing an ARM S/D register clears it).
 func TestRegressVectorSemantics(t *testing.T) {
 	l := liftBlock(t, "c4c1505ff1") // vmaxps xmm6, xmm5, xmm9
-	requireInOrder(t, "vmaxps", l[0], "fcmgt v29.4s, v5.4s, v9.4s", "bsl v29.16b, v5.16b, v9.16b", "mov v6.16b, v29.16b")
+	requireInOrder(t, "vmaxps", l[0], "fcmgt v6.4s, v5.4s, v9.4s", "bsl v6.16b, v5.16b, v9.16b")
 	forbid(t, "vmaxps", l[0], "fmax ...")
 
 	l = liftBlock(t, "c5fa2cd0") // vcvttss2si edx, xmm0
-	requireInOrder(t, "vcvttss2si", l[0], "fcvtzs w22, s0", "fcmeq s30, s0, s0", "and w2, w2, #0x80000000", "orr w22, w22, w2")
+	requireInOrder(t, "vcvttss2si", l[0], "movi v30.2s, #0xcf, lsl #24", "facgt s31, s30, s0", "bsl v31.8b, v0.8b, v30.8b", "fcvtzs w22, s31")
 
 	l = liftBlock(t, "c5f8538de0feffff") // vrcpps xmm1, [rbp-0x120]
 	requireInOrder(t, "vrcpps", l[0], "frecpe v27.4s, v24.4s", "frecps v26.4s, v24.4s, v27.4s", "fmul v27.4s, v27.4s, v26.4s")
@@ -398,7 +399,7 @@ func TestRegressX87Stores(t *testing.T) {
 	// FIST/FISTP give the integer indefinite for NaN and out-of-range values (after rounding in
 	// the control word's mode, TestExecX87Rounding).
 	requireInOrder(t, "fistp word", liftBlock(t, "df18")[0], "frintx d28, d28", "fcvtzs x17, d28", "and w1, w1, #0x8000")
-	requireInOrder(t, "fistp dword", liftBlock(t, "db18")[0], "frintx d28, d28", "fcvtzs x17, d28", "and w1, w1, #0x80000000")
+	requireInOrder(t, "fistp dword", liftBlock(t, "db18")[0], "frintx d28, d28", "facgt d31, d30, d28", "bsl v31.8b, v28.8b, v30.8b", "fcvtzs w17, d31")
 }
 
 // FCMOVcc ST(0), ST(i) took i from the first operand (always ST(0), a no-op) and used fixed ARM
@@ -505,7 +506,7 @@ func TestRegressInt41Continues(t *testing.T) {
 // TestExecStackRsp checks PUSH/POP with RSP operands by execution.
 func TestRegressCallRspOperand(t *testing.T) {
 	lines := liftBlock(t, "ff542438")[0] // call qword ptr [rsp+0x38]
-	requireInOrder(t, "call [rsp+0x38]", lines, "mov x16, x26", "add x16, x16, #56", "ldr x0, [x28, x16]",
+	requireInOrder(t, "call [rsp+0x38]", lines, "add x16, x26, #56", "ldr x0, [x28, x16]",
 		"sub x26, x26, #8", "bl _recomp_indirect_call")
 }
 
@@ -536,9 +537,9 @@ func TestRegressX87UnusedTrap(t *testing.T) {
 // moffs64 (A0-A3) is lowered apart from it (TestRegressMovMoffs).
 func TestRegressAddressingForms(t *testing.T) {
 	requireInOrder(t, "mov rax, fs:[rax+8]", liftBlock(t, "64488b4008")[0],
-		"mov x16, x19", "add x16, x16, #8", "add x16, x16, x27", "ldr x19, [x28, x16]")
+		"add x16, x19, #8", "add x16, x16, x27", "ldr x19, [x28, x16]")
 	requireInOrder(t, "mov rax, fs:[rax+8*rcx]", liftBlock(t, "64488b04c8")[0],
-		"mov x16, x19", "add x16, x16, x21, lsl #3", "add x16, x16, x27", "ldr x19, [x28, x16]")
+		"add x16, x19, x21, lsl #3", "add x16, x16, x27", "ldr x19, [x28, x16]")
 	requireInOrder(t, "mov rax, fs:[0x28]", liftBlock(t, "64488b042528000000")[0], "add x16, x27, #40", "ldr x19, [x28, x16]")
 	for _, tc := range []struct{ name, hex string }{
 		{"mov rax, gs:[0]", "65488b042500000000"},
@@ -547,7 +548,7 @@ func TestRegressAddressingForms(t *testing.T) {
 		requireInOrder(t, tc.name, liftBlock(t, tc.hex)[0], "b _recomp_unsupported_instruction")
 	}
 	requireInOrder(t, "lea rax, [edi+eax]", liftBlock(t, "67488d0407")[0],
-		"mov x16, x24", "add x16, x16, x19", "mov w16, w16", "mov x19, x16")
+		"add x16, x24, x19", "mov w16, w16", "mov x19, x16")
 	requireInOrder(t, "lea rax, [eip+0x23]", liftBlock(t, "67488d0523000000")[0],
 		"movz x16, #0x102b...", "mov w16, w16", "mov x19, x16")
 	forbid(t, "nop [rax+rax]", liftBlock(t, "0f1f440000")[0], "b _recomp_unsupported_instruction")
@@ -605,10 +606,11 @@ func TestRegressStdSetsDirection(t *testing.T) {
 // MOV with a 64-bit absolute address (moffs) trapped as unsupported. It loads the 64-bit
 // address (plus the FS base with an FS override); ADDR32 and GS forms still trap
 // (TestExecMovMoffs runs the flat forms against x86).
+// The first address crosses a 16-byte boundary, which is known here (TestTsoConstantAddress).
 func TestRegressMovMoffs(t *testing.T) {
 	requireInOrder(t, "mov rax, [moffs]", liftBlock(t, "48a1efcdab8967452301")[0],
 		"movz x16, #0xcdef, lsl #0", "movk x16, #0x89ab, lsl #16", "movk x16, #0x4567, lsl #32", "movk x16, #0x123, lsl #48",
-		"ldapr x19, [x7]")
+		"ldr x19, [x28, x16]", "dmb ishld")
 	requireInOrder(t, "mov rax, fs:[moffs]", liftBlock(t, "6448a10800000000000000")[0], "add x16, x16, x27", "ldapr x19, [x7]")
 	requireInOrder(t, "mov [moffs], al", liftBlock(t, "a2efcdab8967452301")[0], "stlrb w19, [x7]")
 	for _, enc := range []string{"67a044332211", "6548a10800000000000000"} {

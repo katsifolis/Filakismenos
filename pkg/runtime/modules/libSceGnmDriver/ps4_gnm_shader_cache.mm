@@ -119,6 +119,9 @@ struct Entry {
     std::string name; // file name in C.dir
     uint64_t content = 0;
     gcn_shader* tmpl = nullptr; // owned
+    // The serialized shader: a hit is made from it. Reading the file again on the CP thread stalled
+    // frames (about 16 ms per hit from an external hard disk).
+    std::shared_ptr<const std::vector<uint8_t>> blob;
 };
 
 // Permutations of a bucket indexed by their specialization hash under one draw slot mask
@@ -232,6 +235,7 @@ std::vector<Entry> LoadFiles(uint64_t bucket, const std::vector<std::string>& fi
             C.rejected++;
             continue;
         }
+        e.blob = std::make_shared<const std::vector<uint8_t>>(blob, blob + blob_size);
         C.loaded++;
         gcn_shader_release_code(e.tmpl, 1);
         e.name = name;
@@ -497,7 +501,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         return hit;
     };
     // No waiting here: a bucket the startup loader has not finished counts as a miss (the caller
-    // translates). Only a hit reads its file.
+    // translates).
     const gcn_shader* base = nullptr;
     {
         std::lock_guard<std::mutex> lk(C.mu);
@@ -525,6 +529,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
     // layout read guest memory), no I/O, no compile.
     const gcn_shader* found = nullptr;
     std::string found_name;
+    std::shared_ptr<const std::vector<uint8_t>> found_blob;
     {
         std::lock_guard<std::mutex> lk(C.mu);
         Bucket& b = C.buckets[key.bucket];
@@ -536,6 +541,7 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
             if (!gcn_shader_matches_draw_spec(e.tmpl, ds, ud, &key.rt, read, ctx)) return false;
             found = e.tmpl;
             found_name = e.name;
+            found_blob = e.blob;
             return true;
         };
         MaskIndex* mi = nullptr;
@@ -592,17 +598,8 @@ gcn_shader* Lookup(const Key& key, uint64_t code_addr, const uint32_t ud[16], gc
         }
     }
     gcn_shader* hit = nullptr;
-    if (found) {
-        const std::string path = C.dir + "/" + found_name;
-        std::vector<uint8_t> data;
-        Key k;
-        const uint8_t* blob = nullptr;
-        size_t blob_size = 0;
-        uint64_t content = 0;
-        if (ReadFile(path, data) && ParseFile(data, &k, &blob, &blob_size, &content) && SameKey(k, key) &&
-            gcn_shader_deserialize(blob, blob_size, code_addr, &hit, nullptr, 0) == GCN_OK)
-            MarkUsed(path);
-    }
+    if (found && gcn_shader_deserialize(found_blob->data(), found_blob->size(), code_addr, &hit, nullptr, 0) == GCN_OK)
+        MarkUsed(C.dir + "/" + found_name);
     gcn_draw_spec_destroy(ds);
     return done(hit);
 }
@@ -643,6 +640,7 @@ void Store(const Key& key, const gcn_shader* sh) {
             e.name = name;
             e.content = h.blob_hash;
             e.tmpl = tmpl;
+            e.blob = std::make_shared<const std::vector<uint8_t>>((const uint8_t*)data, (const uint8_t*)data + size);
             AddEntryLocked(C.buckets[key.bucket], e);
         }
     }

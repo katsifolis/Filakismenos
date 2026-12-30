@@ -295,62 +295,10 @@ func (l *Arm64Lifter) liftShuf(inst disasm.Instruction, nextPC uint64, lines []s
 			return lines, nil
 		}
 
-		immVal := uint8(imm)
-		switch immVal {
-		case 0x00:
-			lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[0]", dLowV, sLowV))
-			if isYmm {
-				lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[0]", dHighV, sHighV))
-			} else if op == x86asm.VPSHUFD {
-				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-			}
-			return lines, nil
-		case 0x55:
-			lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[1]", dLowV, sLowV))
-			if isYmm {
-				lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[1]", dHighV, sHighV))
-			} else if op == x86asm.VPSHUFD {
-				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-			}
-			return lines, nil
-		case 0xaa:
-			lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[2]", dLowV, sLowV))
-			if isYmm {
-				lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[2]", dHighV, sHighV))
-			} else if op == x86asm.VPSHUFD {
-				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-			}
-			return lines, nil
-		case 0xff:
-			lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[3]", dLowV, sLowV))
-			if isYmm {
-				lines = append(lines, fmt.Sprintf("    dup %s.4s, %s.s[3]", dHighV, sHighV))
-			} else if op == x86asm.VPSHUFD {
-				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-			}
-			return lines, nil
-		}
-
-		var maskBytes [16]byte
-		for lane := 0; lane < 4; lane++ {
-			srcLane := (immVal >> (lane * 2)) & 3
-			for b := 0; b < 4; b++ {
-				maskBytes[lane*4+b] = srcLane*4 + byte(b)
-			}
-		}
-		var low64, high64 uint64
-		for i := 0; i < 8; i++ {
-			low64 |= uint64(maskBytes[i]) << (i * 8)
-			high64 |= uint64(maskBytes[8+i]) << (i * 8)
-		}
-
-		lines = append(lines, loadImm64("x16", low64)...)
-		lines = append(lines, loadImm64("x17", high64)...)
-		lines = append(lines, "    fmov d29, x16")
-		lines = append(lines, "    mov v29.d[1], x17")
-		lines = append(lines, fmt.Sprintf("    tbl %s.16b, {%s.16b}, v29.16b", dLowV, sLowV))
+		lanes := shuffleImm4(uint8(imm))
+		lines = appendShuffle(lines, dLowV, sLowV, sLowV, lanes)
 		if isYmm {
-			lines = append(lines, fmt.Sprintf("    tbl %s.16b, {%s.16b}, v29.16b", dHighV, sHighV))
+			lines = appendShuffle(lines, dHighV, sHighV, sHighV, lanes)
 		} else if op == x86asm.VPSHUFD {
 			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 		}
@@ -393,17 +341,9 @@ func (l *Arm64Lifter) liftShuf(inst disasm.Instruction, nextPC uint64, lines []s
 			}
 		}
 
-		// Build the result in v28: the destination may alias either source.
-		shuf := func(d, a, b string) {
-			lines = append(lines, fmt.Sprintf("    mov v28.s[0], %s.s[%d]", a, immVal&3),
-				fmt.Sprintf("    mov v28.s[1], %s.s[%d]", a, (immVal>>2)&3),
-				fmt.Sprintf("    mov v28.s[2], %s.s[%d]", b, (immVal>>4)&3),
-				fmt.Sprintf("    mov v28.s[3], %s.s[%d]", b, (immVal>>6)&3),
-				fmt.Sprintf("    mov %s.16b, v28.16b", d))
-		}
-		shuf(dLowV, s1LowV, s2LowV)
+		lines = appendShuffle(lines, dLowV, s1LowV, s2LowV, shuffleImm4(immVal))
 		if isYmm {
-			shuf(dHighV, s1HighV, s2HighV)
+			lines = appendShuffle(lines, dHighV, s1HighV, s2HighV, shuffleImm4(immVal))
 		} else if isAvx {
 			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 		}
@@ -446,14 +386,9 @@ func (l *Arm64Lifter) liftShuf(inst disasm.Instruction, nextPC uint64, lines []s
 			}
 		}
 
-		// Build the result in v28: the destination may alias either source.
-		lines = append(lines, fmt.Sprintf("    mov v28.d[0], %s.d[%d]", s1LowV, immVal&1),
-			fmt.Sprintf("    mov v28.d[1], %s.d[%d]", s2LowV, (immVal>>1)&1),
-			fmt.Sprintf("    mov %s.16b, v28.16b", dLowV))
+		lines = appendShuffle(lines, dLowV, s1LowV, s2LowV, shuffleImm2(immVal))
 		if isYmm {
-			lines = append(lines, fmt.Sprintf("    mov v28.d[0], %s.d[%d]", s1HighV, (immVal>>2)&1),
-				fmt.Sprintf("    mov v28.d[1], %s.d[%d]", s2HighV, (immVal>>3)&1),
-				fmt.Sprintf("    mov %s.16b, v28.16b", dHighV))
+			lines = appendShuffle(lines, dHighV, s1HighV, s2HighV, shuffleImm2(immVal>>2))
 		} else if isAvx {
 			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 		}
@@ -724,7 +659,7 @@ func (l *Arm64Lifter) liftVectorByteShift(inst disasm.Instruction, isLeft bool, 
 		return lines, nil
 	}
 	if shift <= 0 {
-		if isAvx && dLowV != sLowV {
+		if isAvx {
 			lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, sLowV))
 			if isYmm {
 				lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dHighV, sHighV))
@@ -1116,13 +1051,23 @@ func (l *Arm64Lifter) liftAvx3Op(inst disasm.Instruction, nextPC uint64, armOp s
 // min(a, b) = a < b ? a : b, so the second operand is returned when either is NaN or both are
 // zero (ARM FMAX/FMIN would return NaN or order the zeros). v29 is the mask scratch register.
 func x86MinMax(isMax bool, arr, d, a, b string) []string {
-	cmp := fmt.Sprintf("    fcmgt v29%s, %s%s, %s%s", arr, a, arr, b, arr)
+	x, y := a, b // the mask is x > y
 	if !isMax {
-		cmp = fmt.Sprintf("    fcmgt v29%s, %s%s, %s%s", arr, b, arr, a, arr)
+		x, y = b, a
 	}
-	return []string{cmp,
-		fmt.Sprintf("    bsl v29.16b, %s.16b, %s.16b", a, b),
-		fmt.Sprintf("    mov %s.16b, v29.16b", d)}
+	// BIT/BIF/BSL select by whole lanes. The mask may only go to d when no source is there.
+	m := d
+	sel := fmt.Sprintf("    bsl %s.16b, %s.16b, %s.16b", d, a, b)
+	switch d {
+	case a:
+		m, sel = "v29", fmt.Sprintf("    bif %s.16b, %s.16b, v29.16b", d, b)
+	case b:
+		m, sel = "v29", fmt.Sprintf("    bit %s.16b, %s.16b, v29.16b", d, a)
+	}
+	if arr[0] != '.' { // scalar: lane 0, the lanes above it become b's
+		return []string{fmt.Sprintf("    fcmgt %s%s, %s%s, %s%s", arr, m[1:], arr, x[1:], arr, y[1:]), sel}
+	}
+	return []string{fmt.Sprintf("    fcmgt %s%s, %s%s, %s%s", m, arr, x, arr, y, arr), sel}
 }
 
 // liftMovddup handles MOVDDUP and VMOVDDUP.
@@ -2106,15 +2051,14 @@ func (l *Arm64Lifter) liftRcp(inst disasm.Instruction, nextPC uint64, lines []st
 }
 
 // flushDenormals4s writes v (four floats) to d with denormals replaced by zero of the same
-// sign: all bits but the sign are cleared where the exponent field is zero. Scratch: v25, v26.
+// sign: all bits but the sign are cleared where the magnitude is below the smallest normal
+// number (NaN is not). Scratch: v25, v26.
 func flushDenormals4s(d, v string) []string {
 	return []string{
-		fmt.Sprintf("    shl v25.4s, %s.4s, #1", v),
-		"    movi v26.4s, #0x1, lsl #24",
-		"    cmhi v25.4s, v26.4s, v25.4s",
-		"    movi v26.4s, #0x80, lsl #24",
-		"    orn v25.16b, v26.16b, v25.16b",
-		fmt.Sprintf("    and %s.16b, %s.16b, v25.16b", d, v),
+		"    movi v26.4s, #0x80, lsl #16", // 2^-126
+		fmt.Sprintf("    facgt v25.4s, v26.4s, %s.4s", v),
+		"    ushr v25.4s, v25.4s, #1",
+		fmt.Sprintf("    bic %s.16b, %s.16b, v25.16b", d, v),
 	}
 }
 
@@ -2807,43 +2751,19 @@ func (l *Arm64Lifter) liftVpermil(inst disasm.Instruction, nextPC uint64, isDoub
 	if hasImm {
 		if isDouble {
 			// VPERMILPD: 2 double elements per 128-bit lane
-			sel0 := imm8 & 1
-			sel1 := (imm8 >> 1) & 1
-
-			lines = append(lines, fmt.Sprintf("    mov v18.d[0], %s.d[%d]", sLow, sel0))
-			lines = append(lines, fmt.Sprintf("    mov v18.d[1], %s.d[%d]", sLow, sel1))
-			lines = append(lines, fmt.Sprintf("    mov %s.16b, v18.16b", dLowV))
-
+			lines = appendShuffle(lines, dLowV, sLow, sLow, shuffleImm2(imm8))
 			if isYmm {
 				// the upper lane has its own selectors: imm bits 2 and 3 (VPERMILPS reuses
 				// the low lane's selectors, VPERMILPD does not)
-				sel2 := (imm8 >> 2) & 1
-				sel3 := (imm8 >> 3) & 1
-				lines = append(lines, fmt.Sprintf("    mov v19.d[0], %s.d[%d]", sHigh, sel2))
-				lines = append(lines, fmt.Sprintf("    mov v19.d[1], %s.d[%d]", sHigh, sel3))
-				lines = append(lines, fmt.Sprintf("    mov %s.16b, v19.16b", dHighV))
+				lines = appendShuffle(lines, dHighV, sHigh, sHigh, shuffleImm2(imm8>>2))
 			} else {
 				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 			}
 		} else {
 			// VPERMILPS: 4 float elements per 128-bit lane
-			sel0 := imm8 & 3
-			sel1 := (imm8 >> 2) & 3
-			sel2 := (imm8 >> 4) & 3
-			sel3 := (imm8 >> 6) & 3
-
-			lines = append(lines, fmt.Sprintf("    mov v18.s[0], %s.s[%d]", sLow, sel0))
-			lines = append(lines, fmt.Sprintf("    mov v18.s[1], %s.s[%d]", sLow, sel1))
-			lines = append(lines, fmt.Sprintf("    mov v18.s[2], %s.s[%d]", sLow, sel2))
-			lines = append(lines, fmt.Sprintf("    mov v18.s[3], %s.s[%d]", sLow, sel3))
-			lines = append(lines, fmt.Sprintf("    mov %s.16b, v18.16b", dLowV))
-
+			lines = appendShuffle(lines, dLowV, sLow, sLow, shuffleImm4(imm8))
 			if isYmm {
-				lines = append(lines, fmt.Sprintf("    mov v19.s[0], %s.s[%d]", sHigh, sel0))
-				lines = append(lines, fmt.Sprintf("    mov v19.s[1], %s.s[%d]", sHigh, sel1))
-				lines = append(lines, fmt.Sprintf("    mov v19.s[2], %s.s[%d]", sHigh, sel2))
-				lines = append(lines, fmt.Sprintf("    mov v19.s[3], %s.s[%d]", sHigh, sel3))
-				lines = append(lines, fmt.Sprintf("    mov %s.16b, v19.16b", dHighV))
+				lines = appendShuffle(lines, dHighV, sHigh, sHigh, shuffleImm4(imm8))
 			} else {
 				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 			}
@@ -3125,35 +3045,20 @@ func (l *Arm64Lifter) liftMovmskps(inst disasm.Instruction, nextPC uint64, lines
 		return lines, nil
 	}
 
-	lines = append(lines,
-		fmt.Sprintf("    umov w16, %s.s[0]", sLowV),
-		"    lsr w16, w16, #31",
-		fmt.Sprintf("    umov w17, %s.s[1]", sLowV),
-		"    ubfx w17, w17, #31, #1",
-		"    orr w16, w16, w17, lsl #1",
-		fmt.Sprintf("    umov w17, %s.s[2]", sLowV),
-		"    ubfx w17, w17, #31, #1",
-		"    orr w16, w16, w17, lsl #2",
-		fmt.Sprintf("    umov w17, %s.s[3]", sLowV),
-		"    ubfx w17, w17, #31, #1",
-		"    orr w16, w16, w17, lsl #3",
-	)
-
-	if isYmm {
+	// Each half: the sign bits as 0/1 lanes, then lane 1 (3) added to lane 0 (2) as its bit 1.
+	half := func(v, w string) {
 		lines = append(lines,
-			fmt.Sprintf("    umov w17, %s.s[0]", sHighV),
-			"    ubfx w17, w17, #31, #1",
-			"    orr w16, w16, w17, lsl #4",
-			fmt.Sprintf("    umov w17, %s.s[1]", sHighV),
-			"    ubfx w17, w17, #31, #1",
-			"    orr w16, w16, w17, lsl #5",
-			fmt.Sprintf("    umov w17, %s.s[2]", sHighV),
-			"    ubfx w17, w17, #31, #1",
-			"    orr w16, w16, w17, lsl #6",
-			fmt.Sprintf("    umov w17, %s.s[3]", sHighV),
-			"    ubfx w17, w17, #31, #1",
-			"    orr w16, w16, w17, lsl #7",
+			fmt.Sprintf("    ushr v30.4s, %s.4s, #31", v),
+			"    usra v30.2d, v30.2d, #31",
+			fmt.Sprintf("    fmov %s, s30", w),
+			"    umov w1, v30.s[2]",
+			fmt.Sprintf("    orr %s, %s, w1, lsl #2", w, w),
 		)
+	}
+	half(sLowV, "w16")
+	if isYmm {
+		half(sHighV, "w17")
+		lines = append(lines, "    orr w16, w16, w17, lsl #4")
 	}
 
 	storeCode, okStore := writeRegFrom(dstReg, "x16", "w16")
@@ -3598,24 +3503,9 @@ func (l *Arm64Lifter) liftFpVectorCmp(inst disasm.Instruction, nextPC uint64, li
 	}
 
 	if isScalar {
-		emitCompare("v27", s1LowV, s2LowV)
-		if isDouble {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v27.d[0]", dLowV))
-			if isAvx {
-				lines = append(lines, fmt.Sprintf("    mov %s.d[1], %s.d[1]", dLowV, s1LowV))
-			}
-		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v27.s[0]", dLowV))
-			if isAvx {
-				lines = append(lines,
-					fmt.Sprintf("    mov %s.s[1], %s.s[1]", dLowV, s1LowV),
-					fmt.Sprintf("    mov %s.d[1], %s.d[1]", dLowV, s1LowV),
-				)
-			}
-		}
-		if isAvx {
-			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-		}
+		res, _, finish := scalarResult(inst, dstReg, s1Reg, isDouble, isAvx)
+		emitCompare("v"+res[1:], s1LowV, s2LowV)
+		lines = append(lines, finish...)
 	} else {
 		emitCompare(dLowV, s1LowV, s2LowV)
 		if isYmm {

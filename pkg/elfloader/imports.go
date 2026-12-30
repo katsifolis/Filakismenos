@@ -128,7 +128,7 @@ func resolveImport(main *LoadedELF, rel *Relocation, targets map[string]guestImp
 	jumpSlot := rel.Type == R_X86_64_JUMP_SLOT
 	if jumpSlot {
 		// Calls through known host functions use the GOT slot as their dispatch key.
-		if lookupShim != nil {
+		if lookupShim != nil && !main.IsGuestFirst(rel.SymName) {
 			if shim, ok := lookupShim(rel.SymName); ok {
 				return ImportHostShim, rel.Offset, shim
 			}

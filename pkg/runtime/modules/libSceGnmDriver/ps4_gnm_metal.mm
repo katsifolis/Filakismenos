@@ -14,9 +14,11 @@
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <functional>
 #include <thread>
 #include <deque>
+#include "ps4_gnm_membudget.h"
 #include "ps4_gnm_metal.h"
 #include "ps4_gnm_draw.h"
 #include "ps4_gnm_resources.h"
@@ -69,6 +71,7 @@ extern "C" int32_t sceKernelIsNeoMode(void);
 #define PM4_OP_EVENT_WRITE_EOP             0x47
 #define PM4_OP_EVENT_WRITE_EOS             0x48
 #define PM4_OP_RELEASE_MEM                 0x49
+#define PM4_OP_PFP_SYNC_ME                 0x42
 #define PM4_OP_DMA_DATA                    0x50
 #define PM4_OP_ACQUIRE_MEM                 0x58
 #define PM4_OP_SET_CONFIG_REG              0x68
@@ -132,6 +135,7 @@ static std::atomic<bool> s_logged_dma_ib_sync{false};
 static std::atomic<bool> s_logged_dma_ib_dispatch{false};
 
 static inline bool LogOnce(std::atomic<bool> &flag) {
+    if (flag.load(std::memory_order_relaxed)) return false; // (never cleared; RunCe asks for every packet)
     bool expected = false;
     return flag.compare_exchange_strong(expected, true);
 }
@@ -199,20 +203,27 @@ static void NoteGpuFenceData(GuestContext *ctx, uint64_t addr, uint32_t data_sel
 
 // Make all encoded GPU work complete before the CPU can observe a fence.
 static std::atomic<uint64_t> g_sync_counts[8];
-static const char *const kSyncNames[8] = {"eop", "release_mem", "eos", "write_data", "dma", "ce_dump", "cond_exec", "other"};
-static void SyncGpu(int reason = 7) {
+static const char *const kSyncNames[8] = {"eop", "release_mem", "eos", "write_data", "dma", "ce_dump", "cond_exec", "indirect_args"};
+static void SyncGpu(int reason) {
+    const uint64_t start = ps4draw::TimelineNow();
     if ((reason & 7) <= 3) ps4draw::NoteGpuFence();
-    if (ps4draw::HasPendingWork()) {
-        g_sync_counts[reason & 7]++;
-        ps4draw::Flush(true);
-    }
+    g_sync_counts[reason & 7]++;
+    ps4draw::Flush(true);
+    if (start) ps4draw::TimelineEvent(kSyncNames[reason & 7], start, ps4draw::TimelineNow());
 }
-// Host time spent processing PM4 streams (command processor + Metal encoding), for perf stats.
-static std::atomic<uint64_t> g_cp_ns{0};
+// Submission wall time includes waiting for the encoder and GPU. Thread time excludes blocked waits.
+static std::atomic<uint64_t> g_cp_ns{0}, g_cp_cpu_ns{0};
 extern "C" uint64_t ps4_gnm_take_cp_ns(void) { return g_cp_ns.exchange(0); }
+extern "C" uint64_t ps4_gnm_take_cp_cpu_ns(void) { return g_cp_cpu_ns.exchange(0); }
 struct CpTimer {
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    ~CpTimer() { g_cp_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed); }
+    uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    ~CpTimer() {
+        g_cp_cpu_ns.fetch_add(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0, std::memory_order_relaxed);
+        const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        g_cp_ns.fetch_add(end - t0, std::memory_order_relaxed);
+        ps4draw::TimelineEvent("cp", t0, end);
+    }
 };
 extern "C" void ps4_gnm_print_sync_stats(void) {
     fprintf(stderr, "[ps4-gnm] GPU syncs by reason:");
@@ -421,13 +432,14 @@ static void HandleWriteData(GuestContext *ctx, const uint32_t *p, uint32_t paylo
         behind_label = PendingLabelValue(first + (uint64_t)w * 4, queue, &pv);
     }
     if (!behind_label) {
+        if (ps4draw::KeptRecordPending(first, (uint64_t)ndst * 4)) SyncGpu(7);
         StoreWriteData(ctx, dst_addr, &p[3], ndw, wr_one_addr);
         return;
     }
     std::vector<uint32_t> data(p + 3, p + 3 + ndw); // the ring may be reused before the action runs
     ps4draw::AfterGpu([ctx, dst_addr, wr_one_addr, data = std::move(data)]() {
         StoreWriteData(ctx, dst_addr, data.data(), (uint32_t)data.size(), wr_one_addr);
-    }, queue);
+    }, queue, first, first + (uint64_t)ndst * 4);
 }
 
 // WAIT_REG_MEM (0x3C), 6 payload dwords:
@@ -624,7 +636,7 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
                         dst_gds ? p[3] : dst, n, CpQueue()))
         return;
     ps4draw::GmCpSync(CpQueue());
-    SyncGpu(4);
+    if (ps4draw::HasPendingWork()) SyncGpu(4);
     if (src_sel == 2) {
         uint32_t v = p[1];
         if (!dst_gds && n == 8 && ((uintptr_t)d & 7u) == 0) {
@@ -664,6 +676,7 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
 // 0x2000+, SH 0x2C00+, context 0xA000+, uconfig 0xC000+). Maintained for every
 // submit so draws can be decoded regardless of the Metal path.
 static uint32_t g_liverpool_regs[0x10000];
+static uint64_t g_context_written = ~0ull; // DrawArgs::context_written
 static uint32_t g_cb_extent[8];
 static uint32_t g_db_extent;
 static int g_gnm_stats = -1;
@@ -680,12 +693,42 @@ static void EnsureRegDefaults() {
 static const uint32_t kMaxComputeQueues = 64;
 static uint32_t g_cs_regs[kMaxComputeQueues][CS_REG_BLOCK_SIZE];
 
+// Guest address of the value a VS user SGPR (0x2C4C + i) should hold, where the CP skipped writing an
+// indirect draw's offset; 0 = the register is current.
+// kKeptOffset (+ 1): baseVertex (startInstance) of the draw with ticket g_kept_offsets (ps4draw::ReadKeptOffsets).
+static uint64_t g_offset_source[16];
+static bool g_offsets_skipped; // any of them set
+static constexpr uint64_t kKeptOffset = 1ull << 63;
+static uint64_t g_kept_offsets = 0;
+static uint64_t g_kept_args = 0; // that draw's record
+
+// Registers [reg, reg + count) are being written.
+static void ForgetSkippedOffsets(uint32_t reg, uint32_t count) {
+    if (!g_offsets_skipped || reg >= 0x2C5C || reg + count <= 0x2C4C) return; // (most packets write other registers)
+    for (uint32_t i = 0; i < 16; i++)
+        if (0x2C4C + i - reg < count) g_offset_source[i] = 0;
+}
+
+// Registers [reg, reg + count) are being written (DrawArgs::context_written).
+static inline void NoteContextWrite(uint32_t reg, uint32_t count) {
+    if (reg >= 0xA400 || reg + count <= 0xA000 || !count) return;
+    const uint32_t first = reg < 0xA000 ? 0 : (reg - 0xA000) >> 4, last = std::min(reg + count - 1 - 0xA000, 0x3FFu) >> 4;
+    g_context_written |= (~0ull << first) & (~0ull >> (63 - last));
+}
+
+static void WriteRegs(uint32_t *dst, const uint32_t *values, uint32_t count) {
+    if (count == 1) *dst = *values;
+    else memcpy(dst, values, count * sizeof(uint32_t));
+}
+
 static void ApplySetReg(uint32_t base, const uint32_t *payload, uint32_t payload_dw) {
-    if (payload_dw < 1) return;
-    uint32_t reg = base + (payload[0] & 0xFFFF);
-    for (uint32_t r = 1; r < payload_dw && reg + r - 1 < 0x10000; r++) {
-        g_liverpool_regs[reg + r - 1] = payload[r];
-    }
+    if (payload_dw < 2) return;
+    const uint32_t reg = base + (payload[0] & 0xFFFF);
+    if (reg >= 0x10000) return;
+    const uint32_t count = std::min(payload_dw - 1, 0x10000u - reg);
+    ForgetSkippedOffsets(reg, count);
+    NoteContextWrite(reg, count);
+    WriteRegs(g_liverpool_regs + reg, payload + 1, count);
 }
 
 static bool ReadGuestForDump(void *c, uint64_t addr, void *dst, uint64_t size) {
@@ -821,6 +864,7 @@ static bool RunCe(GuestContext *ctx, CeState &ce, bool force) {
             const uint64_t addr = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
             void *dst = GuestMemPtr(ctx, addr, n);
             if (dst && (uint64_t)off + n <= sizeof(g_const_ram)) {
+                if (ps4draw::KeptRecordPending(addr, n)) SyncGpu(5);
                 ps4draw::NotifyGuestWrite(addr, n, false, 0);
                 memcpy(dst, g_const_ram + off, n);
             }
@@ -877,10 +921,125 @@ static DrawState g_draw;
 
 static std::atomic<bool> s_logged_indirect_draw{false};
 
+// Whether a GCN program never reads user SGPR `reg` (< 16): it replaces it or ends first. Follows the
+// program up to its first branch, and takes an instruction it does not know for a read. 64-bit
+// operands are told apart in VOP1, VOP2 and VOPC only: elsewhere a source may cover two registers, a
+// result replaces its first. *cut: the program goes on behind the `dwords` given.
+static bool NeverReadsUserSgpr(const uint32_t *code, uint32_t dwords, uint32_t reg, bool *cut) {
+    const auto in = [reg](uint32_t first, uint32_t count) { return reg - first < count; };
+    // VOP1 with a double source: V_CVT_{I32,F32,U32}_F64, V_{TRUNC,CEIL,RNDNE,FLOOR}_F64,
+    // V_{RCP,RCP_CLAMP,RSQ,RSQ_CLAMP}_F64, V_SQRT_F64, V_FREXP_{EXP_I32,MANT}_F64, V_FRACT_F64
+    constexpr uint64_t kDoubleVop1 = 1ull << 3 | 1ull << 15 | 1ull << 21 | 0xfull << 23 | 0xfull << 47 | 1ull << 52 | 7ull << 60;
+    for (uint32_t i = 0; i < dwords; i++) {
+        const uint32_t w = code[i];
+        const uint32_t s0 = w & 0xff, s1 = (w >> 8) & 0xff, sdst = (w >> 16) & 0x7f;
+        if (!(w >> 31)) { // VOP2, VOPC (0x3e), VOP1 (0x3f)
+            const uint32_t op = w >> 25, src = w & 0x1ff, vdst = (w >> 17) & 0xff;
+            const uint32_t op1 = (w >> 9) & 0xff;
+            // VOPC: bit 5 of the opcode is set for F64, I64 and U64; VOP2 has no 64-bit source
+            const bool pair = op == 0x3e ? (vdst & 0x20) != 0 : op == 0x3f && op1 < 64 && (kDoubleVop1 >> op1 & 1);
+            if (src == 249 || src == 250 || in(src, pair ? 2 : 1)) return false; // (SDWA and DPP forms)
+            if ((op == 1 || op == 2) && in(op1, 1)) return false; // V_READLANE, V_WRITELANE
+            if ((op == 1 || (op == 0x3f && op1 == 2)) && vdst == reg) return true; // or V_READFIRSTLANE
+            if (src == 255 || op == 0x20 || op == 0x21) i++; // a literal; V_MADMK and V_MADAK have one
+        } else if ((w >> 23) == 0x17f) { // SOPP
+            if (sdst == 1) return true;                     // S_ENDPGM
+            if (sdst != 0 && sdst != 12) return false;      // S_NOP, S_WAITCNT
+        } else if ((w >> 23) == 0x17e) { // SOPC
+            if (sdst == 16 || in(s0, 2) || in(s1, 2)) return false; // (S_SETVSKIP: the next writes may not happen)
+            if (s0 == 255 || s1 == 255) i++;
+        } else if ((w >> 23) == 0x17d) { // SOP1
+            const bool move = s1 == 3 || s1 == 4; // S_MOV_B32, S_MOV_B64
+            const bool plain = move || (s1 >= 7 && s1 <= 26) || (s1 >= 36 && s1 <= 45); // unary, S_*_SAVEEXEC, S_QUADMASK
+            if (!plain || in(s0, 2)) return false;
+            if (sdst == reg || (s1 == 4 && sdst + 1 == reg)) return true;
+            if (s0 == 255) i++;
+        } else if ((w >> 28) == 0xb) { // SOPK: S_MOVK_I32, otherwise a read of the destination or a jump
+            const uint32_t op = (w >> 23) & 0x1f;
+            if (op == 0 && sdst == reg) return true;
+            if (op > 16 || in(sdst, 1)) return false;
+        } else if ((w >> 30) == 2) { // SOP2
+            if (((w >> 23) & 0x7f) == 43 || in(s0, 2) || in(s1, 2)) return false; // (S_CBRANCH_G_FORK)
+            if (sdst == reg) return true;
+            if (s0 == 255 || s1 == 255) i++;
+        } else if ((w >> 27) == 0x18) { // SMRD: S_LOAD and S_BUFFER_LOAD_DWORDx1..16
+            const uint32_t op = (w >> 22) & 0x1f, base = ((w >> 9) & 0x3f) * 2;
+            if (op > 12 || (op & 7) > 4 || in(base, op >= 8 ? 4 : 2)) return false;
+            if (!(w & 0x100)) { // the offset is an SGPR, or a literal in the next dword
+                if (s0 == reg) return false;
+                if (s0 == 255) i++;
+            }
+            if (in((w >> 15) & 0x7f, 1u << (op & 7))) return true;
+        } else {
+            const uint32_t enc = w >> 26;
+            if (enc == 0x32) continue; // VINTRP
+            if (++i == dwords) break;
+            const uint32_t w2 = code[i], rsrc = ((w2 >> 16) & 0x1f) * 4;
+            if (enc == 0x34) { // VOP3
+                if (in(w2 & 0x1ff, 2) || in((w2 >> 9) & 0x1ff, 2) || in((w2 >> 18) & 0x1ff, 2)) return false;
+            } else if (enc == 0x38 || enc == 0x3a) { // MUBUF, MTBUF: V# and offset
+                if (in(rsrc, 4) || (w2 >> 24) == reg) return false;
+            } else if (enc == 0x3c) { // MIMG: T# and S#
+                if (in(rsrc, 8) || in(((w2 >> 21) & 0x1f) * 4, 4)) return false;
+            } else if (enc != 0x36 && enc != 0x37 && enc != 0x3e) { // DS, FLAT, EXP: vector registers only
+                return false;
+            }
+        }
+    }
+    *cut = true;
+    return false;
+}
+
+// Whether the vertex program at `pgm` (SPI_SHADER_PGM_LO_VS .. RSRC2_VS) may read the user SGPR in VS
+// register `reg` (relative to 0x2C00).
+static bool VsMayReadUserSgpr(GuestContext *ctx, const uint32_t *pgm, uint32_t reg) {
+    const uint32_t ud = reg - 0x4C;
+    if (ud >= 16) return true;
+    if (ud >= ((pgm[3] >> 1) & 0x1f)) return false; // USER_SGPR: how many are loaded
+    const uint64_t addr = ((uint64_t)pgm[0] | (uint64_t)(pgm[1] & 0xFF) << 32) << 8;
+    const auto *code = (const uint32_t *)GuestMemPtr(ctx, addr, 4);
+    if (!code) return true;
+    const uint64_t left = ctx->mem_size - addr;
+    const uint32_t bytes = (uint32_t)std::min<uint64_t>(0x4000 - (addr & 0x3fff), left); // (the next page may be unmapped)
+    bool cut = false;
+    if (NeverReadsUserSgpr(code, bytes / 4, ud, &cut)) return false;
+    if (!cut || left < bytes + 0x4000ull || ps4_gpumem_range_has_holes(code + bytes / 4, 0x4000)) return true;
+    return !NeverReadsUserSgpr(code, bytes / 4 + 0x1000, ud, &cut);
+}
+
+// Before a draw: read the offsets the CP skipped after all, if the program may use them. Only a program
+// that changed since IndirectOffsetsOverwritten looked at it does.
+static void ReadSkippedOffsets(GuestContext *ctx) {
+    if (!g_offsets_skipped) return;
+    g_offsets_skipped = false;
+    for (uint32_t ud = 0; ud < 16; ud++) {
+        uint64_t addr = g_offset_source[ud];
+        if (!addr) continue;
+        if (!VsMayReadUserSgpr(ctx, &g_liverpool_regs[0x2C48], 0x4C + ud)) {
+            g_offsets_skipped = true;
+            continue;
+        }
+        if (addr >= kKeptOffset) {
+            uint32_t value[2];
+            if (addr == kKeptOffset) g_sync_counts[7]++; // one wait for both
+            g_offset_source[ud] = 0;
+            if (ps4draw::ReadKeptOffsets(g_kept_offsets, value)) {
+                g_liverpool_regs[0x2C4C + ud] = value[addr - kKeptOffset];
+                continue;
+            }
+            addr = g_kept_args + 12 + (addr - kKeptOffset) * 4; // no copy (a GPU error): what the record holds now
+        }
+        SyncGpu(7);
+        if (const void *value = GuestMemPtr(ctx, addr, 4)) memcpy(&g_liverpool_regs[0x2C4C + ud], value, 4);
+        g_offset_source[ud] = 0;
+    }
+}
+
 static void DoDraw(GuestContext *ctx, const char *name, bool indexed, uint32_t index_offset, uint32_t count,
                    uint32_t max_size) {
     DumpShadersForDraw(ctx, name, false);
     if (!ps4draw::Enabled() && !ps4draw::Init(ctx)) return;
+    ReadSkippedOffsets(ctx);
     ps4draw::DrawArgs a;
     a.indexed = indexed;
     a.index_base = g_draw.index_base;
@@ -888,9 +1047,97 @@ static void DoDraw(GuestContext *ctx, const char *name, bool indexed, uint32_t i
     a.index_offset = index_offset;
     a.count = count;
     a.max_index = max_size;
+    a.context_written = &g_context_written;
     a.num_instances = g_draw.num_instances ? g_draw.num_instances : 1;
     a.name = name;
     (void)ps4draw::Draw(ctx, g_liverpool_regs, a);
+}
+
+// Whether the CP can skip writing an indirect draw's offsets to its register file: the following
+// packets replace both user SGPRs (bv / sil: VS registers relative to 0x2C00, 0 = none) before a draw
+// can read them. The next indirect draw naming a register replaces it too. `vs_pgm`: SPI_SHADER_PGM_LO_VS
+// .. RSRC2_VS now. Fences, waits, copies and dispatches do not access VS registers. They may let the
+// guest change a program looked at here, so ReadSkippedOffsets looks again at each draw.
+static bool IndirectOffsetsOverwritten(GuestContext *ctx, const uint32_t *p, uint32_t left, uint32_t bv, uint32_t si,
+                                       const uint32_t *vs_pgm) {
+    uint32_t pgm[4] = {vs_pgm[0], vs_pgm[1], vs_pgm[2], vs_pgm[3]};
+    const auto may_read = [&](uint32_t reg) { return reg && VsMayReadUserSgpr(ctx, pgm, reg); };
+    while (left) {
+        const uint32_t header = *p++;
+        --left;
+        if (IsNopPad(header)) continue;
+        const uint32_t n = ((header >> 16) & 0x3fff) + 1;
+        if ((header >> 30) != 3 || n > left) return false;
+        switch ((header >> 8) & 0xff) {
+        case PM4_OP_SET_SH_REG: {
+            const uint32_t first = p[0] & 0xffff;
+            if (bv - first < n - 1) bv = 0;
+            if (si - first < n - 1) si = 0;
+            if (!bv && !si) return true;
+            for (uint32_t i = 0; i < 4; i++)
+                if (0x48 + i - first < n - 1) pgm[i] = p[1 + 0x48 + i - first];
+            break;
+        }
+        case PM4_OP_DRAW_INDIRECT:
+        case PM4_OP_DRAW_INDEX_INDIRECT: {
+            if (n < 3 || (header & 1)) return false; // (predicated: may not run)
+            const uint32_t next_bv = p[1] & 0xffff, next_si = p[2] & 0xffff;
+            if (bv == next_bv || bv == next_si) bv = 0;
+            if (si == next_bv || si == next_si) si = 0;
+            if (!bv && !si) return true;
+            if (may_read(bv) || may_read(si)) return false;
+            break;
+        }
+        case PM4_OP_DRAW_INDEX_2:
+        case PM4_OP_DRAW_INDEX_AUTO:
+        case PM4_OP_DRAW_INDEX_OFFSET_2:
+            if (may_read(bv) || may_read(si)) return false;
+            break;
+        case PM4_OP_CLEAR_STATE: // resets context registers only
+        case PM4_OP_PFP_SYNC_ME:
+        case PM4_OP_WAIT_REG_MEM:
+        case PM4_OP_EVENT_WRITE:
+        case PM4_OP_EVENT_WRITE_EOP:
+        case PM4_OP_EVENT_WRITE_EOS:
+        case PM4_OP_ACQUIRE_MEM:
+        case PM4_OP_DMA_DATA:
+        case PM4_OP_DISPATCH_DIRECT:
+        case PM4_OP_DISPATCH_INDIRECT:
+        case PM4_OP_INCREMENT_DE_COUNTER:
+        case PM4_OP_WAIT_ON_CE_COUNTER:
+        case PM4_OP_NOP:
+        case PM4_OP_SET_CONTEXT_REG:
+        case PM4_OP_SET_UCONFIG_REG:
+        case PM4_OP_SET_BASE:
+        case PM4_OP_INDEX_BASE:
+        case PM4_OP_INDEX_TYPE:
+        case PM4_OP_INDEX_BUFFER_SIZE:
+        case PM4_OP_NUM_INSTANCES: break;
+        default: return false;
+        }
+        p += n;
+        left -= n;
+    }
+    return false;
+}
+
+// PS4_GNM_CHECK_STATE=1 (debug): compares the offsets the GPU kept with what the CPU reads after a full
+// drain at the draw.
+static void CheckKeptOffsets(GuestContext *ctx, uint64_t addr) {
+    static const bool on = getenv("PS4_GNM_CHECK_STATE") != nullptr;
+    if (!on) return;
+    static uint64_t draws = 0, bad = 0;
+    SyncGpu(7);
+    uint32_t kept[2] = {};
+    const void *now = GuestMemPtr(ctx, addr, 8);
+    if (!ps4draw::ReadKeptOffsets(g_kept_offsets, kept) || !now || memcmp(kept, now, 8) != 0) {
+        if (++bad <= 20)
+            fprintf(stderr, "[ps4-gnm] kept offsets check: draw %llu differs (0x%llx)\n", (unsigned long long)draws,
+                    (unsigned long long)addr);
+    }
+    if (++draws % 1000 == 0)
+        fprintf(stderr, "[ps4-gnm] kept offsets check: %llu draws, %llu differ\n", (unsigned long long)draws,
+                (unsigned long long)bad);
 }
 
 // Executes one DRAW_INDIRECT / DRAW_INDEX_INDIRECT argument record at guest address `args`:
@@ -898,18 +1145,21 @@ static void DoDraw(GuestContext *ctx, const char *name, bool indexed, uint32_t i
 //   non-indexed: {vertexCount, instanceCount, startVertex, startInstance}
 // The CP writes baseVertex / startInstance into the user SGPRs named by bvl / sil (register
 // offsets relative to 0x2C00, 0 = none). Preferably the GPU reads the arguments itself (no
-// CPU/GPU round trip); otherwise pending GPU work is drained once (*synced) because the
-// arguments may be GPU-produced (culling compute), and they are read on the CPU.
+// CPU/GPU round trip). For CPU fallback, check each record until a full drain covers the batch.
+// `single`: the packet's only record; the offsets it leaves in the registers can then be kept on the GPU.
 static void DrawIndirectRecord(GuestContext *ctx, bool indexed, uint64_t args, uint32_t bvl, uint32_t sil,
-                               bool *synced) {
+                               bool *synced, bool offsets_overwritten, bool single) {
     const char *name = indexed ? "DRAW_INDEX_INDIRECT" : "DRAW_INDIRECT";
     const auto ud_slot = [](uint32_t reg) {
         // SPI_SHADER_USER_DATA_VS_0..15 (0x2C4C..0x2C5B, relative to 0x2C00)
         return reg == 0 ? -1 : (reg >= 0x4C && reg < 0x5C) ? (int)(reg - 0x4C) : -2;
     };
     const int bv_ud = ud_slot(bvl), si_ud = ud_slot(sil);
+    if (bvl) ForgetSkippedOffsets(0x2C00 + bvl, 1);
+    if (sil) ForgetSkippedOffsets(0x2C00 + sil, 1);
     if (bv_ud != -2 && si_ud != -2 && (ps4draw::Enabled() || ps4draw::Init(ctx))) {
         DumpShadersForDraw(ctx, name, false);
+        ReadSkippedOffsets(ctx);
         ps4draw::DrawArgs a;
         a.indexed = indexed;
         a.index_base = g_draw.index_base;
@@ -919,20 +1169,45 @@ static void DrawIndirectRecord(GuestContext *ctx, bool indexed, uint64_t args, u
         a.indirect_addr = args;
         a.base_vertex_ud = bv_ud;
         a.start_instance_ud = si_ud;
-        if (ps4draw::Draw(ctx, g_liverpool_regs, a)) return;
+        a.offsets_overwritten = offsets_overwritten;
+        a.context_written = &g_context_written;
+        uint64_t kept = 0;
+        // only the latest draw's offsets are kept: no other register may still need an earlier one's
+        if (indexed && single && !offsets_overwritten && (bvl || sil) &&
+            std::none_of(g_offset_source, g_offset_source + 16, [](uint64_t s) { return s >= kKeptOffset; }))
+            a.kept_offsets = &kept;
+        if (ps4draw::Draw(ctx, g_liverpool_regs, a)) {
+            if (kept) {
+                if (bv_ud >= 0) g_offset_source[bv_ud] = kKeptOffset;
+                if (si_ud >= 0) g_offset_source[si_ud] = kKeptOffset + 1;
+                g_kept_offsets = kept;
+                g_kept_args = args;
+                g_offsets_skipped = true;
+                CheckKeptOffsets(ctx, args + 12);
+            }
+            if (offsets_overwritten) { // (indexed)
+                if (bv_ud >= 0) g_offset_source[bv_ud] = args + 12;
+                if (si_ud >= 0) g_offset_source[si_ud] = args + 16;
+                g_offsets_skipped = true;
+            }
+            return;
+        }
     }
-    if (!*synced) {
+    if (!*synced && ps4draw::IndirectArgsNeedSync(args, indexed, true)) {
         SyncGpu(7);
         *synced = true;
     }
-    const uint32_t *ia = (const uint32_t *)GuestMemPtr(ctx, args, 20);
-    if (!ia || !ia[0] || !ia[1]) return;
+    const uint32_t *ia = (const uint32_t *)GuestMemPtr(ctx, args, indexed ? 20 : 16);
+    if (!ia) return;
     const uint32_t base_vertex = indexed ? ia[3] : ia[2];
     const uint32_t start_inst = indexed ? ia[4] : ia[3];
+    // Also for an empty draw: IndirectOffsetsOverwritten counts on these writes.
     if (bvl && bvl < 0x400) g_liverpool_regs[0x2C00 + bvl] = base_vertex;
     if (sil && sil < 0x400) g_liverpool_regs[0x2C00 + sil] = start_inst;
+    if (!ia[0] || !ia[1]) return;
     const uint32_t saved_inst = g_draw.num_instances;
     const uint32_t saved_indx_offset = g_liverpool_regs[0xA102];
+    NoteContextWrite(0xA102, 1);
     if (!indexed && !bvl) g_liverpool_regs[0xA102] = base_vertex;
     g_draw.num_instances = ia[1];
     if (indexed)
@@ -940,6 +1215,7 @@ static void DrawIndirectRecord(GuestContext *ctx, bool indexed, uint64_t args, u
     else
         DoDraw(ctx, name, false, 0, ia[0], 0);
     g_liverpool_regs[0xA102] = saved_indx_offset;
+    NoteContextWrite(0xA102, 1);
     g_draw.num_instances = saved_inst;
 }
 
@@ -1019,12 +1295,14 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                     else *out = 0;
                 };
                 bool changed = false;
-                for (uint32_t n = 0; n < 8; n++) {
-                    if (reg == 0x318 + 15 * n) {
+                const uint32_t offset = reg - 0x318;
+                if (offset < 8 * 15) {
+                    const uint32_t n = offset / 15;
+                    if (offset % 15 == 0) {
                         if (count == 0x0e || count == 0x0d || count == 0x0b) hint(count, &g_cb_extent[n]);
                         else g_cb_extent[n] = 0;
                         changed = true;
-                    } else if (reg == 0x318 + 15 * n + 7 && count == 4) {
+                    } else if (offset % 15 == 7 && count == 4) {
                         hint(4, &g_cb_extent[n]);
                         changed = true;
                     }
@@ -1043,6 +1321,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                 uint32_t cs[CS_REG_BLOCK_SIZE];
                 memcpy(cs, &g_liverpool_regs[CS_REG_BLOCK_BASE], sizeof(cs));
                 ps4draw::SetRegDefaults(g_liverpool_regs);
+                g_context_written = ~0ull;
                 memcpy(&g_liverpool_regs[CS_REG_BLOCK_BASE], cs, sizeof(cs));
                 break;
             }
@@ -1170,33 +1449,29 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
                 break;
             case PM4_OP_DRAW_INDIRECT:
             case PM4_OP_DRAW_INDEX_INDIRECT:
-                // {data_offset, base_vtx_loc, start_inst_loc, draw_initiator}
-                if (payload_dw >= 3 && g_draw.indirect_base) {
-                    bool synced = false;
-                    DrawIndirectRecord(ctx, opcode == PM4_OP_DRAW_INDEX_INDIRECT, g_draw.indirect_base + payload[0],
-                                       payload[1] & 0xFFFF, payload[2] & 0xFFFF, &synced);
-                }
-                break;
             case PM4_OP_DRAW_INDIRECT_MULTI:
-            case PM4_OP_DRAW_INDEX_INDIRECT_MULTI:
-                // {data_offset, base_vtx_loc, start_inst_loc, count, stride, draw_initiator}: the CP
-                // walks `count` argument records `stride` bytes apart, each executed like a single
-                // DRAW_[INDEX_]INDIRECT (shadPS4 Liverpool::ProcessGraphics, DrawIndirect).
-                if (payload_dw >= 5 && g_draw.indirect_base) {
-                    const bool indexed = opcode == PM4_OP_DRAW_INDEX_INDIRECT_MULTI;
-                    const uint32_t count = payload[3];
-                    const uint32_t stride = payload[4] ? payload[4] : (indexed ? 20u : 16u);
+            case PM4_OP_DRAW_INDEX_INDIRECT_MULTI: {
+                // {data_offset, base_vtx_loc, start_inst_loc, [count, stride], draw_initiator}
+                const bool multi = opcode == PM4_OP_DRAW_INDIRECT_MULTI || opcode == PM4_OP_DRAW_INDEX_INDIRECT_MULTI;
+                if (payload_dw >= (multi ? 5u : 3u) && g_draw.indirect_base) {
+                    const bool indexed = opcode == PM4_OP_DRAW_INDEX_INDIRECT || opcode == PM4_OP_DRAW_INDEX_INDIRECT_MULTI;
+                    const uint32_t count = multi ? payload[3] : 1;
+                    const uint32_t stride = multi && payload[4] ? payload[4] : (indexed ? 20u : 16u);
                     if (count > 65536) {
                         if (LogOnce(s_logged_indirect_draw))
                             fprintf(stderr, "[ps4-gnm] implausible indirect multi draw count %u; skipped (logged once)\n", count);
                         break;
                     }
                     bool synced = false;
+                    const uint32_t bv = payload[1] & 0xffff, si = payload[2] & 0xffff;
+                    const bool replaced = indexed && (bv || si) && IndirectOffsetsOverwritten(
+                        ctx, payload + payload_dw, dcb_dw - pc - 1 - payload_dw, bv, si, &g_liverpool_regs[0x2C48]);
                     for (uint32_t i = 0; i < count; i++)
                         DrawIndirectRecord(ctx, indexed, g_draw.indirect_base + payload[0] + (uint64_t)i * stride,
-                                           payload[1] & 0xFFFF, payload[2] & 0xFFFF, &synced);
+                                           bv, si, &synced, replaced, count == 1);
                 }
                 break;
+            }
             case PM4_OP_DISPATCH_DIRECT:
                 DumpShadersForDraw(ctx, "DISPATCH_DIRECT", true);
                 if (payload_dw >= 4 && (payload[3] & 1) && (ps4draw::Enabled() || ps4draw::Init(ctx)))
@@ -1348,12 +1623,21 @@ static bool ProcessComputePackets(ComputeSubmit &sub, bool skip_wait) {
             break;
         case PM4_OP_SET_SH_REG: {
             const uint32_t off = payload[0] & 0xFFFF;
+            const uint32_t first = 0x2C00 + off - CS_REG_BLOCK_BASE;
+            if (first < CS_REG_BLOCK_SIZE && payload_dw - 1 <= CS_REG_BLOCK_SIZE - first) {
+                WriteRegs(g_cs_regs[slot] + first, payload + 1, payload_dw - 1);
+                break;
+            }
+            // A packet crossing the queue-local block can also write shared registers.
             for (uint32_t r = 1; r < payload_dw; r++) {
                 const uint32_t reg = 0x2C00 + off + r - 1;
                 if (reg >= CS_REG_BLOCK_BASE && reg < CS_REG_BLOCK_BASE + CS_REG_BLOCK_SIZE)
                     g_cs_regs[slot][reg - CS_REG_BLOCK_BASE] = payload[r];
-                else if (reg < 0x10000)
+                else if (reg < 0x10000) {
+                    ForgetSkippedOffsets(reg, 1);
+                    NoteContextWrite(reg, 1);
                     g_liverpool_regs[reg] = payload[r];
+                }
             }
             break;
         }
@@ -1411,8 +1695,16 @@ static void StartGfxWatchdog();
 static void RunComputeQueue(uint32_t slot, bool force) {
     ComputeQueueState &q = g_cq[slot];
     const uint64_t timeouts = q.timeouts;
-    const bool stopped = q.Run(force, clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
-                               [](ComputeSubmit &sub, bool skip) { return ProcessComputePackets(sub, skip); });
+    const bool stopped = q.Run(force, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), [](ComputeSubmit &sub, bool skip) {
+        // the ring's span: the walk never replaces frames[0] (bottom_is_ring)
+        const uint32_t span_dw = sub.frames.empty() ? 0 : sub.frames.front().dw;
+        if (!ProcessComputePackets(sub, skip)) return false;
+        // A truncated last packet drops the rest of the span without a step. The span is consumed all the
+        // same, and the driver stores its end only for a submission processed inside the doorbell.
+        if (span_dw && sub.read_ptr && sub.ring_size_dw)
+            __atomic_store_n(sub.read_ptr, (sub.read_base_dw + span_dw) % sub.ring_size_dw, __ATOMIC_SEQ_CST);
+        return true;
+    });
     g_cq_timeouts += q.timeouts - timeouts;
     if (stopped) {
         g_cq_suspends++;
@@ -1457,7 +1749,7 @@ struct GfxSubmit {
     GuestContext *ctx = nullptr;
     const uint32_t *dcb = nullptr, *ccb = nullptr;
     uint32_t dcb_dw = 0, ccb_dw = 0;
-    std::function<void()> present; // a flip queued behind the command buffers before it
+    std::function<void()> present; // a flip (or the driver's own interrupt) queued behind the command buffers before it
 };
 static struct {
     std::deque<GfxSubmit> pending;
@@ -1474,16 +1766,26 @@ static struct {
 // wait still unsatisfied, and the 1 ms poll may resume a wait before the wake-up is counted).
 // The counters are ps4draw::FlipWaits(); read without the CP lock by ps4_gnm_metal_flip_wait_stats.
 static std::atomic<bool> g_flip_wait_suspended{false};
-// The wait thread (StartGfxWatchdog) sleeps on g_wake_cv for at most 1 ms; a released flip label
-// wakes it at once. Its own lock, never the CP lock: the flip completes on the presenter's or the
-// GPU's completion thread.
+// The wait thread (StartGfxWatchdog) sleeps on g_wake_cv: for at most 1 ms while a queue is
+// suspended, where a released flip label wakes it at once, and otherwise until one is. Its own lock,
+// never the CP lock: the flip completes on the presenter's or the GPU's completion thread.
 static pthread_mutex_t g_wake_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake_cv = PTHREAD_COND_INITIALIZER;
 static bool g_wake_pending = false;
+// A queue may be suspended. Set at every new suspension, cleared by the wait thread when it finds
+// none; written with the CP lock and g_wake_mu held, so read under either.
+static bool g_wake_poll = false;
 // The wait thread's end at exit (StopGfxWatchdog): it takes the CP lock and reads the queues'
 // state, all static objects that exit() destroys; locking the destroyed recursive_mutex threw
 // ("recursive_mutex lock failed", an abort after the process's last line). Under g_wake_mu.
 static bool g_watchdog_exit = false, g_watchdog_stopped = false;
+// PS4_GNM_CP_THREAD=1 (ps4draw::CpThread): submissions, compute doorbells and flips are posted here in
+// call order and the wait thread runs them, so the guest's call returns at once, as on the console,
+// where the command processor reads the buffers on its own. Under g_wake_mu; g_posted / g_ran: jobs
+// posted and jobs that have run. Never destroyed: guest threads may still submit while exit() runs.
+static std::deque<std::function<void()>> &g_inbox = *new std::deque<std::function<void()>>;
+static uint64_t g_posted = 0, g_ran = 0;
+static pthread_cond_t g_ran_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_watchdog_stopped_cv = PTHREAD_COND_INITIALIZER;
 static constexpr uint64_t kGfxWaitLimitMs = 50;
 // A wait for a VideoOut flip label (sceGnmInsertWaitFlipDone) lasts until the display takes the
@@ -1500,6 +1802,7 @@ static uint64_t WaitPollAddress(const uint32_t *words) {
 }
 
 static void StartGfxWatchdog();
+static void StartWaitThread();
 
 // Runs queued graphics work until the queue is empty or suspended. `force` continues a
 // suspended stream past its wait. Called with the CP lock held.
@@ -1622,14 +1925,42 @@ static void StopGfxWatchdog() {
     pthread_mutex_unlock(&g_wake_mu);
 }
 
+// A queue was suspended (CP lock held): starts the wait thread, or wakes it if it sleeps untimed. It
+// looks at the queues at once, so a wait satisfied before g_wake_poll was set is not missed.
 static void StartGfxWatchdog() {
-    static bool started = false;
-    if (started) return;
-    started = true;
+    if (g_wake_poll) return;
+    pthread_mutex_lock(&g_wake_mu);
+    g_wake_poll = true;
+    g_wake_pending = true;
+    pthread_cond_signal(&g_wake_cv);
+    pthread_mutex_unlock(&g_wake_mu);
+    StartWaitThread();
+}
+
+static void StartWaitThread() {
+    static std::once_flag once;
+    std::call_once(once, [] {
     atexit(StopGfxWatchdog);
     std::thread([] {
+        if (ps4draw::CpThread()) {
+            pthread_setname_np("GNM CP");
+            // on the frame's critical path, as the encoder thread
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
         for (;;) {
             pthread_mutex_lock(&g_wake_mu);
+            while (!g_wake_pending && !g_wake_poll && g_inbox.empty()) pthread_cond_wait(&g_wake_cv, &g_wake_mu);
+            if (!g_inbox.empty() && !g_watchdog_exit) {
+                std::function<void()> job = std::move(g_inbox.front());
+                g_inbox.pop_front();
+                pthread_mutex_unlock(&g_wake_mu);
+                job();
+                pthread_mutex_lock(&g_wake_mu);
+                g_ran++;
+                pthread_cond_broadcast(&g_ran_cv);
+                // a queue suspended by this job is looked at before the next one (below, without a wait)
+                g_wake_pending = true;
+            }
             if (!g_wake_pending) {
                 const struct timespec ms1 = {0, 1000000};
                 pthread_cond_timedwait_relative_np(&g_wake_cv, &g_wake_mu, &ms1);
@@ -1638,19 +1969,48 @@ static void StartGfxWatchdog() {
             if (g_watchdog_exit) {
                 g_watchdog_stopped = true;
                 pthread_cond_broadcast(&g_watchdog_stopped_cv);
+                pthread_cond_broadcast(&g_ran_cv);
                 pthread_mutex_unlock(&g_wake_mu);
                 return;
             }
             pthread_mutex_unlock(&g_wake_mu);
             std::scoped_lock lock(g_state.mutex);
-            if ((g_gfx.active && g_gfx.suspended_at) || AnyComputeSuspended()) {
+            const auto suspended = [] { return (g_gfx.active && g_gfx.suspended_at) || AnyComputeSuspended(); };
+            if (suspended()) {
                 @autoreleasepool {
                     PumpQueues();
                     ps4draw::WaitKernelCompiles();
                 }
             }
+            if (!suspended()) {
+                pthread_mutex_lock(&g_wake_mu);
+                g_wake_poll = false;
+                pthread_mutex_unlock(&g_wake_mu);
+            }
         }
     }).detach();
+    });
+}
+
+static void Post(std::function<void()> job) {
+    pthread_mutex_lock(&g_wake_mu);
+    g_inbox.push_back(std::move(job));
+    g_posted++;
+    pthread_cond_signal(&g_wake_cv);
+    pthread_mutex_unlock(&g_wake_mu);
+    StartWaitThread();
+}
+
+// What a posted job keeps: the calling thread's own context ends with the thread. The command processor
+// only uses the guest memory's base and size.
+static GuestContext *ProcessContext(GuestContext *ctx) { return ctx && ctx->process_ctx ? ctx->process_ctx : ctx; }
+
+// Everything posted so far has run (a queue may still be suspended). Not on the wait thread.
+static void WaitPosted() {
+    pthread_mutex_lock(&g_wake_mu);
+    const uint64_t upto = g_posted; // not an empty inbox: other threads may go on submitting
+    while (g_ran < upto && !g_watchdog_stopped) pthread_cond_wait(&g_ran_cv, &g_wake_mu);
+    pthread_mutex_unlock(&g_wake_mu);
 }
 
 } // namespace
@@ -1658,8 +2018,10 @@ static void StartGfxWatchdog() {
 extern "C" void ps4_gnm_metal_flip_label_released(void) {
     if (g_flip_wait_suspended.load(std::memory_order_acquire)) ps4draw::FlipWaits().wakes.fetch_add(1, std::memory_order_relaxed);
     pthread_mutex_lock(&g_wake_mu);
-    g_wake_pending = true;
-    pthread_cond_signal(&g_wake_cv);
+    if (g_wake_poll) { // else no queue waits, and one suspended later looks at the label first
+        g_wake_pending = true;
+        pthread_cond_signal(&g_wake_cv);
+    }
     pthread_mutex_unlock(&g_wake_mu);
 }
 
@@ -1683,10 +2045,22 @@ int ps4_gnm_metal_init(GuestContext *ctx) {
     return ps4draw::Init(ctx) ? 0 : -1;
 }
 
+static int32_t ProcessComputeNow(GuestContext *ctx, const uint32_t *words, uint32_t size_dw, uint32_t pipe_id, uint32_t queue_slot,
+                                 uint32_t *read_ptr, uint32_t ring_size_dw, uint32_t read_base_dw);
+
 int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t *words, uint32_t size_dw,
                                               uint32_t pipe_id, uint32_t queue_slot, uint32_t *read_ptr,
                                               uint32_t ring_size_dw, uint32_t read_base_dw) {
     if (!ctx || !words || size_dw == 0) return 0;
+    if (!ps4draw::CpThread())
+        return ProcessComputeNow(ctx, words, size_dw, pipe_id, queue_slot, read_ptr, ring_size_dw, read_base_dw);
+    ctx = ProcessContext(ctx);
+    Post([=] { ProcessComputeNow(ctx, words, size_dw, pipe_id, queue_slot, read_ptr, ring_size_dw, read_base_dw); });
+    return 1; // not consumed yet: the read pointer advances as the packets complete
+}
+
+static int32_t ProcessComputeNow(GuestContext *ctx, const uint32_t *words, uint32_t size_dw, uint32_t pipe_id, uint32_t queue_slot,
+                                 uint32_t *read_ptr, uint32_t ring_size_dw, uint32_t read_base_dw) {
     EnsureRegDefaults();
     {
         static std::atomic<int> logged{0};
@@ -1727,14 +2101,39 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
 }
 
 void ps4_gnm_metal_reset_compute_queue(uint32_t queue_slot) {
+    WaitPosted();
     std::scoped_lock lock(g_state.mutex);
     g_cq[queue_slot % kMaxComputeQueues].Reset();
 }
+
+static void ProcessSubmitsNow(const std::vector<GfxSubmit> &subs);
 
 int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                              const uint64_t *dcb_gpu_addrs, const uint32_t *dcb_sizes_in_bytes,
                                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
     if (!ctx || count == 0) return 0;
+    if (ps4draw::CpThread()) ctx = ProcessContext(ctx);
+    // the caller's arrays end with the call; the command buffers stay the guest's
+    std::vector<GfxSubmit> subs(count);
+    for (uint32_t b = 0; b < count; b++) {
+        GfxSubmit &sub = subs[b];
+        sub.ctx = ctx;
+        if (ccb_gpu_addrs && ccb_sizes_in_bytes && ccb_gpu_addrs[b] && ccb_sizes_in_bytes[b]) {
+            sub.ccb = (const uint32_t *)GuestMemPtr(ctx, ccb_gpu_addrs[b], ccb_sizes_in_bytes[b]);
+            sub.ccb_dw = ccb_sizes_in_bytes[b] / 4;
+        }
+        // DCB (Draw Command Buffer); fences/interrupts are raised in stream order.
+        if (dcb_gpu_addrs && dcb_sizes_in_bytes && dcb_gpu_addrs[b] && dcb_sizes_in_bytes[b]) {
+            sub.dcb = (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
+            sub.dcb_dw = dcb_sizes_in_bytes[b] / 4;
+        }
+    }
+    if (ps4draw::CpThread()) Post([subs = std::move(subs)] { ProcessSubmitsNow(subs); });
+    else ProcessSubmitsNow(subs);
+    return 0;
+}
+
+static void ProcessSubmitsNow(const std::vector<GfxSubmit> &subs) {
     EnsureRegDefaults();
     std::scoped_lock lock(g_state.mutex);
     CpTimer cp_timer;
@@ -1752,47 +2151,64 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
     }
 
     @autoreleasepool {
-        for (uint32_t b = 0; b < count; b++) {
-            GfxSubmit sub;
-            sub.ctx = ctx;
-            if (ccb_gpu_addrs && ccb_sizes_in_bytes && ccb_gpu_addrs[b] && ccb_sizes_in_bytes[b]) {
-                sub.ccb = (const uint32_t *)GuestMemPtr(ctx, ccb_gpu_addrs[b], ccb_sizes_in_bytes[b]);
-                sub.ccb_dw = ccb_sizes_in_bytes[b] / 4;
-            }
-            // DCB (Draw Command Buffer); fences/interrupts are raised in stream order.
-            if (dcb_gpu_addrs && dcb_sizes_in_bytes && dcb_gpu_addrs[b] && dcb_sizes_in_bytes[b]) {
-                sub.dcb = (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
-                sub.dcb_dw = dcb_sizes_in_bytes[b] / 4;
-            }
-            g_gfx.pending.push_back(sub);
-        }
+        g_gfx.pending.insert(g_gfx.pending.end(), subs.begin(), subs.end());
         RunGfxQueue(false);
         PumpQueues();
         ps4draw::OnSubmit();
         ps4draw::WaitKernelCompiles();
     }
-    return 0;
+}
+
+void ps4_gnm_metal_raise_after_submits(uint32_t irq_id) {
+    if (!ps4draw::CpThread()) { // the submissions were processed inside the calls
+        ps4_gnm_signal_interrupt(irq_id);
+        return;
+    }
+    Post([irq_id] {
+        std::scoped_lock lock(g_state.mutex);
+        @autoreleasepool {
+            GfxSubmit sub; // an entry of the graphics queue: behind a suspended command buffer too
+            sub.present = [irq_id] { ps4draw::AfterGpu([irq_id] { ps4_gnm_signal_interrupt(irq_id); }); };
+            g_gfx.pending.push_back(std::move(sub));
+            if (!g_gfx.suspended_at) RunGfxQueue(false);
+        }
+    });
 }
 
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
                           void (*on_done)(void *), void *arg) {
+    if (!addr && !ps4draw::CpThread()) return 0; // a blank flip, everything before it processed: the caller completes it
     const GuestContext *mem_ctx = ctx && ctx->process_ctx ? ctx->process_ctx : ctx;
     const uint64_t pace_word = // as the title flips
         ps4_metal_screen_pace_word(mem_ctx ? mem_ctx->mem_base : nullptr, mem_ctx ? mem_ctx->mem_size : 0);
-    std::scoped_lock lock(g_state.mutex);
+    if (ps4draw::CpThread()) ctx = ProcessContext(ctx);
     std::function<void()> fn;
     if (on_done) fn = [on_done, arg]() { on_done(arg); };
+    GfxSubmit sub; // the flip as an entry of the graphics queue
+    sub.ctx = ctx;
+    sub.present = [=]() {
+        if (on_reached) on_reached(arg);
+        std::function<void()> done = fn;
+        if (ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(done), pace_word)) return;
+        // no renderer (nothing was drawn yet, or no GPU): the picture the CPU wrote, as VideoOut's own fallback
+        if (addr) ps4draw::PresentFromGuestMemory(ctx, addr, width, height, pitch, tiling_mode, pixel_format);
+        if (fn) fn();
+    };
+    if (ps4draw::CpThread()) {
+        Post([sub = std::move(sub)] {
+            std::scoped_lock lock(g_state.mutex);
+            @autoreleasepool {
+                // as below: at once, unless the frame is still behind a suspended wait
+                if (g_gfx.active || !g_gfx.pending.empty()) g_gfx.pending.push_back(sub);
+                else sub.present();
+            }
+        });
+        return 1;
+    }
+    std::scoped_lock lock(g_state.mutex);
     if (g_gfx.active || !g_gfx.pending.empty()) {
         // the frame is still being rendered behind a suspended wait: flip after it
-        GfxSubmit sub;
-        sub.ctx = ctx;
-        sub.present = [=]() {
-            if (on_reached) on_reached(arg);
-            std::function<void()> done = fn;
-            if (!ps4draw::Present(ctx, addr, width, height, pitch, tiling_mode, pixel_format, std::move(done), pace_word) && fn)
-                fn(); // no GPU target any more: complete the flip without a new picture
-        };
         g_gfx.pending.push_back(std::move(sub));
         return 1;
     }
@@ -1820,6 +2236,7 @@ int ps4_gnm_metal_debug_release_gpu(void) {
 }
 
 void ps4_gnm_metal_wait_gpu_idle(void) {
+    WaitPosted();
     std::scoped_lock lock(g_state.mutex);
     ps4draw::Flush(true);
 }
@@ -1840,6 +2257,7 @@ extern "C" void ps4_gnm_capture_save_for_quit(double timeout_s) {
 }
 
 void ps4_gnm_metal_destroy(void) {
+    WaitPosted();
     std::scoped_lock lock(g_state.mutex);
     ps4draw::Shutdown();
 }

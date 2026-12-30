@@ -287,8 +287,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
             g_metalLayer.colorspace = srgb;
             CGColorSpaceRelease(srgb);
         }
-        // The FPS display is the presenter's own overlay (hud_texture); the system Metal HUD
-        // still appears when MTL_HUD_ENABLED=1 is set in the environment at launch.
+        // The FPS display is the presenter's own overlay (hud_texture); with MTL_HUD_ENABLED=1 in
+        // the environment at launch it is the system Metal HUD, and the overlay stays off.
         g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
         // Drawable policy (docs/present-pacing.md): three drawables (one on screen, one waiting
         // for its refresh, one being filled) and vsync; the presenter thread is the only GPU-path
@@ -882,7 +882,7 @@ static bool is_srgb_format(MTLPixelFormat f) {
 // Performance overlay: frame rate and frame time drawn by the presenter into the corner of
 // the drawable (the screenshot path copies the frame before it, so captures stay clean).
 // It replaces the system Metal HUD, which does not appear for an app started from Finder.
-// On and off with the settings window (MTL_HUD_ENABLED overrides it).
+// On and off with the settings window; always off when MTL_HUD_ENABLED is set (1 = the system HUD instead).
 #define HUD_SLOTS 3
 static struct {
     double window_start, last;
@@ -2021,11 +2021,14 @@ static void metal_screen_forward_mouse_event(NSEvent *event) {
     }
 }
 
-// PS4_BACKGROUND_WINDOW=visible: an automated run the user watches in front. Its input comes from its scripts
+// PS4_BACKGROUND_WINDOW=visible or active: an automated run the user watches in front. Its input comes from its scripts
 // only (ps4_pad.m), so the user's keys and mouse, which can reach this window, are not forwarded to the title.
 static bool automated_run(void) {
     static int on = -1;
-    if (on < 0) on = ps4_background_mode(getenv("PS4_BACKGROUND_WINDOW")) == PS4_BG_VISIBLE;
+    if (on < 0) {
+        const int mode = ps4_background_mode(getenv("PS4_BACKGROUND_WINDOW"));
+        on = mode == PS4_BG_VISIBLE || mode == PS4_BG_ACTIVE;
+    }
     return on != 0;
 }
 

@@ -21,6 +21,9 @@ type Instruction struct {
 	// conservative default.
 	CarryDead    bool
 	OverflowDead bool
+	// VecDead: the parts of the vector registers above lane 0 that cannot be read after this
+	// instruction before being written again (see vec_liveness.go). None is the default.
+	VecDead VecParts
 }
 
 // BasicBlock represents a straight-line sequence of instructions.
@@ -706,6 +709,7 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+		AnalyzeVecLiveness(fn)
 	}
 	return fn, discoveredCalls, nil
 }
@@ -1248,6 +1252,7 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+		AnalyzeVecLiveness(fn)
 	}
 	return fn, discoveredCalls, nil
 }

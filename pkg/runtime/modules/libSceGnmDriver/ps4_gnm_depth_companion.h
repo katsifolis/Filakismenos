@@ -35,6 +35,26 @@ inline bool IndependentDepthCompanion(id<MTLTexture> companion, uint64_t version
     return true;
 }
 
+// Whether shaders can read depth texture t itself as the R32Float image its copy is, through
+// DepthValueView: reads, filtered samples and gathers return the same bits (depth_companion.mm compares
+// them). Not Depth16Unorm, whose filtered values are rounded differently.
+inline bool DepthReadsAsR32Float(id<MTLTexture> t) {
+    const MTLPixelFormat f = t.pixelFormat;
+    return (f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8) &&
+           t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1;
+}
+
+// The depth values of t with the other channels of an R32Float image (0, 0, 1), which a depth format
+// does not define.
+inline id<MTLTexture> DepthValueView(id<MTLTexture> t) {
+    return [t newTextureViewWithPixelFormat:t.pixelFormat
+                                textureType:MTLTextureType2D
+                                     levels:NSMakeRange(0, 1)
+                                     slices:NSMakeRange(0, 1)
+                                    swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleZero,
+                                                                          MTLTextureSwizzleZero, MTLTextureSwizzleOne)];
+}
+
 } // namespace ps4gnm
 
 #endif

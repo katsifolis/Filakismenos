@@ -168,7 +168,25 @@ void FoldConvert(IR::Inst& inst, IR::Opcode opposite) {
     }
 }
 
+/// Where `a` decides a boolean operation, a select on `a` in its other operand always takes the same
+/// arm: `a && (a ? x : y)` is `a && x`, `a || (a ? x : y)` is `a || y`.
+void TakeDecidedArm(IR::Inst& inst, size_t arm) {
+    const auto unwrapped = [](IR::Value value) {
+        const IR::Inst* const ref{value.TryInst()};
+        return ref && ref->GetOpcode() == IR::Opcode::ConditionRef ? ref->Arg(0) : value;
+    };
+    for (const size_t i : {0u, 1u}) {
+        const IR::Value cond{unwrapped(inst.Arg(1 - i))};
+        const IR::Inst* const select{unwrapped(inst.Arg(i)).TryInst()};
+        if (!cond.IsImmediate() && select && select->GetOpcode() == IR::Opcode::SelectU1 &&
+            unwrapped(select->Arg(0)) == cond) {
+            inst.SetArg(i, select->Arg(arm));
+        }
+    }
+}
+
 void FoldLogicalAnd(IR::Inst& inst) {
+    TakeDecidedArm(inst, 1);
     if (!FoldCommutative<bool>(inst, [](bool a, bool b) { return a && b; })) {
         return;
     }
@@ -186,6 +204,18 @@ void FoldSelect(IR::Inst& inst) {
     const IR::Value cond{inst.Arg(0)};
     if (cond.IsImmediate()) {
         inst.ReplaceUsesWithAndRemove(cond.U1() ? inst.Arg(1) : inst.Arg(2));
+        return;
+    }
+    // Predicated register writes often select the old value under the same EXEC bit.
+    for (size_t arm : {1u, 2u}) {
+        const auto* inner = inst.Arg(arm).TryInst();
+        if (inner && inner->GetOpcode() == inst.GetOpcode() && inner->Arg(0) == cond) {
+            inst.SetArg(arm, inner->Arg(arm));
+        }
+    }
+    if (inst.Arg(1) == inst.Arg(2)) {
+        inst.ReplaceUsesWithAndRemove(inst.Arg(1));
+        return;
     }
     if (inst.GetOpcode() == IR::Opcode::SelectU1) {
         if (inst.Arg(1).IsImmediate() && inst.Arg(1).U1() == true && inst.Arg(2).IsImmediate() &&
@@ -196,6 +226,7 @@ void FoldSelect(IR::Inst& inst) {
 }
 
 void FoldLogicalOr(IR::Inst& inst) {
+    TakeDecidedArm(inst, 2);
     if (!FoldCommutative<bool>(inst, [](bool a, bool b) { return a || b; })) {
         return;
     }
@@ -452,6 +483,12 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
         FoldWhenAllImmediates(inst, [](s64 a, s64 b) { return a < b; });
         return;
     case IR::Opcode::ULessThan32:
+        if (const auto* lhs = inst.Arg(0).TryInst(); lhs && lhs->GetOpcode() == IR::Opcode::BitwiseAnd32 &&
+            lhs->Arg(1).IsImmediate() && inst.Arg(1).IsImmediate() &&
+            lhs->Arg(1).U32() < inst.Arg(1).U32()) {
+            inst.ReplaceUsesWithAndRemove(IR::Value{true});
+            return;
+        }
         FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a < b; });
         return;
     case IR::Opcode::ULessThan64:
@@ -506,7 +543,11 @@ void ConstantPropagation(IR::Block& block, IR::Inst& inst) {
         FoldWhenAllImmediates(inst, [](u64 a, u64 b) { return a != b; });
         return;
     case IR::Opcode::BitwiseAnd32:
-        FoldWhenAllImmediates(inst, [](u32 a, u32 b) { return a & b; });
+        // Combine masks before testing for zero to discard unreachable relative registers.
+        if (FoldCommutative<u32>(inst, [](u32 a, u32 b) { return a & b; }) &&
+            inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == 0) {
+            inst.ReplaceUsesWithAndRemove(IR::Value{0u});
+        }
         return;
     case IR::Opcode::BitwiseAnd64:
         FoldWhenAllImmediates(inst, [](u64 a, u64 b) { return a & b; });

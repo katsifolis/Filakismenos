@@ -2552,6 +2552,7 @@ var knownDirectShims = []string{
 	"strcpy",
 	"strncpy",
 	"strcmp",
+	"sincosf",
 	// Direct Memory & VMM
 	"sceKernelAllocateDirectMemory",
 	"sceKernelAllocateMainDirectMemory",

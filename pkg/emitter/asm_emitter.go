@@ -176,7 +176,7 @@ func collectUnresolvedImports(loaded *elfloader.LoadedELF, bindings []elfloader.
 func NewAsmEmitter(loaded *elfloader.LoadedELF, d *disasm.Disassembler, l *lifter.Arm64Lifter, bindings []elfloader.ImportBinding) *AsmEmitter {
 	shimMap := ImportShimMap(loaded, bindings, "")
 	bindAddr := func(name string, addr uint64) {
-		if name == "" || addr == 0 {
+		if name == "" || addr == 0 || loaded.IsGuestFirst(name) {
 			return
 		}
 		if shim, ok := LookupShim(name); ok {
@@ -426,6 +426,8 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 	w := &buf
 	// Chunk workers share the emitter, so lifting state is per call.
 	l := e.lifter.Clone()
+	l.SetOutOfLine(true)
+	islands := 0 // slow paths emitted inside a function (label numbers)
 	var linesBuf []string
 
 	w.WriteString("// Chunk ")
@@ -468,6 +470,7 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 		w.WriteString(lifter.FunctionPrologue)
 		w.WriteByte('\n')
 
+		pending := 0 // lines written since the oldest slow path not yet emitted
 		for bi, blockAddr := range fn.BlockOrder {
 			block := fn.Blocks[blockAddr]
 			if block == nil {
@@ -508,6 +511,17 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 						w.WriteString(line)
 						w.WriteByte('\n')
 					}
+					if l.HasSlowPaths() {
+						pending += len(lines)
+					}
+					if pending > slowPathReach {
+						islands++
+						skip := "L_slow_skip_" + strconv.Itoa(islands)
+						w.WriteString("    b " + skip + "\n")
+						writeLines(w, l.TakeSlowPaths())
+						w.WriteString(skip + ":\n")
+						pending = 0
+					}
 				}
 			}
 			// A block that falls through hands the next one CF in the block-boundary sense.
@@ -532,7 +546,9 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 				}
 			}
 		}
-		w.WriteString("    ldr x30, [sp], #16\n    ret\n\n")
+		w.WriteString("    ldr x30, [sp], #16\n    ret\n")
+		writeLines(w, l.TakeSlowPaths())
+		w.WriteByte('\n')
 	}
 	writeResumeTable(w, chunkIdx, resume)
 
@@ -543,6 +559,19 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 	}
 
 	return writeFileIfChanged(path, buf.Bytes())
+}
+
+// slowPathReach is how many lines (at most an instruction each) may follow a branch to a slow
+// path before the slow paths are emitted: a TBNZ reaches 8191 instructions. The slow paths before
+// a branch's own count as well: at most 8 instructions for the 7 lines or more of an ordered access,
+// so less than 6900 instructions in all.
+const slowPathReach = 6000
+
+func writeLines(w *bytes.Buffer, lines []string) {
+	for _, line := range lines {
+		w.WriteString(line)
+		w.WriteByte('\n')
+	}
 }
 
 // resumePoint is an exception landing pad at guest address guest, a block of the recompiled

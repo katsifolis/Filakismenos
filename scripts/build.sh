@@ -35,7 +35,7 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+NCPU="${NCPU:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 
 echo "=== [ps4-recomp] 1/5: Checking 3rdparty submodules ==="
 if [ -f .gitmodules ] && command -v git &>/dev/null; then
@@ -104,7 +104,7 @@ cp 3rdparty/minimp3/minimp3.h "$STAGING_DIR/minimp3/"
 
 echo "=== [ps4-recomp] 4/5: Compiling standalone binary ==="
 mkdir -p bin
-go build -ldflags="$GO_LDFLAGS" -o bin/ps4-recomp ./cmd/ps4-recomp
+go build -trimpath -ldflags="$GO_LDFLAGS" -o bin/ps4-recomp ./cmd/ps4-recomp
 
 echo "=== [ps4-recomp] 5/5: Cleaning temporary staging area ==="
 # Clean staged files, preserving .gitkeep

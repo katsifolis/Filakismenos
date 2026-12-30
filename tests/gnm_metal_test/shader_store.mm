@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The persistent shader caches keep their bulk on disk: a translation cached in the session and by
-// an earlier one comes back whole although the templates in memory carry no SPIR-V or MSL, and a
+// The persistent shader caches: a translation cached in the session and by an earlier one comes back
+// whole although the templates in memory carry no SPIR-V or MSL, also without its file, and a
 // stored Metal library still builds pipelines after its file was unlinked (it is mapped, not
 // read). Run by TestMetalShaderStore (pkg/runtime): "write", then "read" in a new process.
 
@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <filesystem>
 #include <string>
 
 #include "gcn_recompiler.h"
@@ -100,6 +101,11 @@ void TestTranslations(bool write) {
     gcn_shader_release_code(hit, 1);
     Check(!gcn_shader_msl(hit), "MSL released");
     Check(gcn_shader_is_compatible(hit, ud, &rt, ReadGuest, nullptr), "still comparable with a draw");
+    if (write) return;
+    // A hit does not read the disk: a slow drive would stall the frame.
+    Check(std::filesystem::remove_all(ps4gnm_shader_cache::TitleDir() + "/gcn") > 1, "cache files deleted");
+    hit = ps4gnm_shader_cache::Lookup(key, kAddr, ud, ReadGuest, nullptr);
+    Check(hit && ps4gnm_shader_cache::SameTranslation(hit, fresh, &why), "hit without its file");
 }
 
 void TestLibraries(id<MTLDevice> dev, const std::string& dir, bool write) {

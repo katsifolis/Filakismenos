@@ -110,6 +110,15 @@ func TestImportBindingsAgree(t *testing.T) {
 			t.Errorf("report is missing %q (%v)", tt.rel.SymName, tt.report)
 		})
 	}
+	// The export of a system module keeps its own code; any other linked memcpy becomes the shim.
+	loaded.DynSymbols = []elfloader.Symbol{{Name: copyNID, Address: 0x200}}
+	if got := NewAsmEmitter(loaded, nil, nil, bindings).shimMap[0x200]; got != "shim_memcpy" {
+		t.Errorf("linked memcpy dispatches to %q", got)
+	}
+	loaded.PreferGuest(loaded.DynSymbols)
+	if got, ok := NewAsmEmitter(loaded, nil, nil, bindings).shimMap[0x200]; ok {
+		t.Errorf("memcpy of a system module dispatches to %q", got)
+	}
 	if imp := em.unresolved[0x120]; imp.nid != elfloader.NIDPrefix(weakNID) || imp.lib != "libExample" {
 		t.Errorf("unresolved diagnostic = %+v", imp)
 	}

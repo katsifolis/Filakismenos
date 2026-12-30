@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -126,6 +127,16 @@ func TestParseArgsTSO(t *testing.T) {
 	cfg, err = ParseArgs([]string{"eboot.bin", "-tso=false"})
 	if err != nil || cfg.TSO {
 		t.Fatalf("-tso=false: TSO = %v, err %v; want off", cfg != nil && cfg.TSO, err)
+	}
+}
+
+func TestParseArgsSystemModules(t *testing.T) {
+	cfg, err := ParseArgs([]string{"-system-module", "libA.sprx", "--system-module=libB.sprx", "game.elf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ElfPath != "game.elf" || !slices.Equal(cfg.SystemModules, []string{"libA.sprx", "libB.sprx"}) {
+		t.Fatalf("ElfPath = %q, SystemModules = %q", cfg.ElfPath, cfg.SystemModules)
 	}
 }
 

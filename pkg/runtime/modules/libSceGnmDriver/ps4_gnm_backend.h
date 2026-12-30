@@ -253,6 +253,7 @@ public:
     // whether work was encoded there between two looks (the renderer's asynchronous compute routing).
     uint64_t EncoderSerialOf(GnmCmdTarget t) const { return enc_[(int)t].serial; }
     uint64_t CommandsOf(GnmCmdTarget t) const { return enc_[(int)t].commands; }
+    uint64_t ComputeEncoderBarriers() const { return encoder_barriers_; }
     bool EncoderDirty() const { return enc_[(int)enc_target_].dirty_for_barrier; }
     void ClearEncoderDirty() { enc_[(int)enc_target_].dirty_for_barrier = false; }
     virtual bool BeginRender(const GnmPassDesc& d) = 0;
@@ -323,7 +324,7 @@ public:
     virtual void Dispatch(MTLSize groups, MTLSize threads_per_group) = 0;
     virtual void DispatchThreads(MTLSize threads, MTLSize threads_per_group) = 0;
     virtual void DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize threads_per_group) = 0;
-    // copies and fills (inside BeginCopies … EndEncoder)
+    // copies and fills (BeginCopies, or BeginCompute on Metal 4)
     virtual void CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer> dst, uint64_t dst_off, uint64_t n) = 0;
     virtual void FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) = 0;
     virtual void CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) = 0;
@@ -359,9 +360,11 @@ public:
     // the kind of each command buffer part from the part at the same position of the previous
     // frame (the allocator trim); Metal 3 does nothing.
     virtual void NoteFrameEnd() {}
-    virtual void PrintEncoderTimes(uint64_t) {} // PS4_GNM_ENCODER_TIMES, Metal 3
+    virtual void PrintEncoderTimes(uint64_t) {} // PS4_GNM_ENCODER_TIMES
+    virtual void ProfileNextDispatch(uint64_t) {} // PS4_GNM_SHADER_TIMES on Metal 4
 
 protected:
+    uint64_t encoder_barriers_ = 0; // emitted inside compute encoders, encoder thread only
     GnmBindOps ops_{};
     void BeforeCommand() {
         EncoderTrack& x = enc_[(int)enc_target_];

@@ -928,9 +928,12 @@ void EmitContext::DefinePushDataBlock() {
 }
 
 EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
-                                                 BufferType buffer_type, Id data_type) {
+                                                 BufferType buffer_type, Id data_type,
+                                                 u32 uniform_bytes) {
     // Define array type.
-    const Id record_array_type{TypeRuntimeArray(data_type)};
+    const Id record_array_type{
+        uniform_bytes ? TypeArray(data_type, ConstU32(std::max(uniform_bytes >> elem_shift, 1U)))
+                      : TypeRuntimeArray(data_type)};
     // Define block struct type. Don't perform decorations twice on the same Id.
     const Id struct_type{TypeStruct(record_array_type)};
     if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
@@ -942,13 +945,16 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_cohere
         buf_type_ids.push_back(record_array_type);
     }
     // Define buffer binding interface.
-    constexpr auto storage_class = spv::StorageClass::StorageBuffer;
+    const auto storage_class =
+        uniform_bytes ? spv::StorageClass::Uniform : spv::StorageClass::StorageBuffer;
     const Id struct_pointer_type{TypePointer(storage_class, struct_type)};
     const Id pointer_type = TypePointer(storage_class, data_type);
     const Id id{AddGlobalVariable(struct_pointer_type, storage_class)};
     Decorate(id, spv::Decoration::Binding, binding.unified);
     Decorate(id, spv::Decoration::DescriptorSet, 0U);
-    if (!is_written) {
+    if (uniform_bytes) {
+        // read-only by its storage class
+    } else if (!is_written) {
         Decorate(id, spv::Decoration::NonWritable);
     } else if (is_coherent) {
         // The guest V# MTYPE marks this buffer as shared between invocations;
@@ -1001,6 +1007,13 @@ void EmitContext::DefineBuffers() {
 
         // Define aliases depending on the shader usage.
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+        spv_buffer.is_coherent = is_coherent;
+        if (ProvenBufferRange(desc, buf_sharp).const_in_range) {
+            spv_buffer.const_bytes = desc.const_bytes;
+        }
+        // PS4Recomp: see buffer_range_pass.cpp (its loads are all in range: no other access)
+        const u32 uniform_bytes =
+            desc.const_only ? spv_buffer.const_bytes : 0;
         if (desc.buffer_type == BufferType::Guest && !profile.needs_buffer_offsets) {
             // Bound at the dword below the base (Metal buffer offsets are dword aligned).
             spv_buffer.misalign = u32(buf_sharp.base_address & 3);
@@ -1013,26 +1026,26 @@ void EmitContext::DefineBuffers() {
         }
         if (True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
-                DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
+                DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64, uniform_bytes);
         }
         // (misaligned stores go through the U32 alias with atomics, whatever the data type)
         if (True(desc.used_types & IR::Type::U32) || (spv_buffer.misalign != 0 && desc.is_written)) {
             spv_buffer.Alias(PointerType::U32) =
-                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, U32[1]);
+                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, U32[1], uniform_bytes);
         }
         if (True(desc.used_types & IR::Type::F32)) {
             spv_buffer.Alias(PointerType::F32) =
-                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, F32[1]);
+                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, F32[1], uniform_bytes);
         }
         if (True(desc.used_types & IR::Type::U16)) {
             spv_buffer.Alias(PointerType::U16) =
-                DefineBuffer(desc.is_written, is_coherent, 1, desc.buffer_type, U16);
+                DefineBuffer(desc.is_written, is_coherent, 1, desc.buffer_type, U16, uniform_bytes);
         }
         // (16-bit loads from an odd base address read bytes: EmitLoadBufferU16)
         if (True(desc.used_types & IR::Type::U8) ||
             ((spv_buffer.misalign & 1) != 0 && True(desc.used_types & IR::Type::U16))) {
             spv_buffer.Alias(PointerType::U8) =
-                DefineBuffer(desc.is_written, is_coherent, 0, desc.buffer_type, U8);
+                DefineBuffer(desc.is_written, is_coherent, 0, desc.buffer_type, U8, uniform_bytes);
         }
         ++binding.unified;
     }
@@ -1120,6 +1133,10 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     const auto format = desc.is_atomic ? GetFormat(image) : spv::ImageFormat::Unknown;
     const auto type = image.GetViewType(desc.is_array);
     const u32 sampled = desc.is_written ? 2 : 1;
+    if (desc.is_cube) {
+        ctx.AddCapability(spv::Capability::SampledCubeArray);
+        return ctx.TypeImage(sampled_type, spv::Dim::Cube, false, true, false, sampled, format);
+    }
     switch (type) {
     case AmdGpu::ImageType::Color1D:
     case AmdGpu::ImageType::Color2D:
@@ -1172,6 +1189,7 @@ void EmitContext::DefineImagesAndSamplers() {
             .is_integer = is_integer,
             .is_storage = is_storage,
             .mip_fallback_mode = mip_fallback_mode,
+            .is_cube = image_desc.is_cube,
         });
         interfaces.push_back(id);
     }

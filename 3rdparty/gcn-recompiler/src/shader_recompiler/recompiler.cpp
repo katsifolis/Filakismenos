@@ -42,8 +42,11 @@ IR::Inst* EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg
         auto* ir_block = pools.block_pool.Create(pools.inst_pool);
         ir_block->cfg_block = &block;
         block.ir_block = ir_block;
-        const Gcn::GcnInst* fall_through =
-            block.branch_false ? &program.ins_list[block.branch_false->begin_index] : nullptr;
+        std::span<const Gcn::GcnInst> fall_through;
+        if (const auto* next = block.branch_false) {
+            fall_through = std::span{program.ins_list}.subspan(
+                next->begin_index, next->end_index - next->begin_index + 1);
+        }
         translator.Translate(ir_block, block.begin, block.cond,
                              std::span{program.ins_list}.subspan(start, size), fall_through);
         if (block.cond == IR::Condition::Switch) {
@@ -162,6 +165,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
     Shader::Optimization::DeadCodeEliminationPass(program);
     Shader::Optimization::CollectShaderInfoPass(program, profile);
+    Shader::Optimization::BufferRangePass(program, profile);
     Shader::IR::DumpProgram(program, info);
 
     if (info.hw_stage == HwStage::Fragment && runtime_info.hw.fs.obj_prim_id) {

@@ -18,6 +18,7 @@
 #include "ps4_sync_objects.h"
 #include "ps4_threading.h"
 #include "ps4_kernel_time.h"
+#include "ps4_core_placement.h"
 #include <errno.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -384,7 +385,7 @@ static void gm_sleep_until(const struct timespec *abs) {
   int64_t ns = (int64_t)(abs->tv_sec - now.tv_sec) * 1000000000 + (abs->tv_nsec - now.tv_nsec);
   if (ns <= 0) return;
   struct timespec d = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
-  while (nanosleep(&d, &d) != 0 && errno == EINTR) {
+  while (ps4_guest_nanosleep(&d, &d) != 0 && errno == EINTR) {
   }
 }
 

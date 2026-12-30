@@ -215,6 +215,9 @@ struct InfoPersistent {
     // PS4Recomp: buffer accesses through V#s loaded at run time read and write guest memory
     // through the guest page table (GCN_BUFFER_BDA_PAGETABLE) and report to the fault buffer
     bool uses_guest_memory{};
+    // PS4Recomp: the translation relies on WrittenBuffersApart (resource.h);
+    // StageSpecialization::Compare checks it for every dispatch
+    bool needs_buffers_apart{};
     // PS4Recomp: image reads through a T# loaded at run time that read the null image
     u32 null_image_reads{};
     // PS4Recomp: T# tables the shader indexes at run time (their entries are images)
@@ -230,6 +233,9 @@ struct InfoPersistent {
     // lanes that reach it, because nothing after it needs the whole wave (predicate_wave64_pass.cpp,
     // EndsNeedTheWave). GCN ends the whole wave there; the wave's other lanes run on (known gap).
     u32 per_lane_ends{};
+    // PS4Recomp (buffer_range_pass.cpp): flatbuf dword where a record of zeros starts, which loads
+    // of a record past the end of its buffer read instead; 0: none
+    u32 zero_record_dw{};
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
@@ -336,6 +342,11 @@ struct Info : InfoPersistent {
 
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const {
+        return ReadUdReg<T>(user_data, ptr_index, dword_offset);
+    }
+
+    template <typename T>
+    static T ReadUdReg(std::span<const u32> user_data, u32 ptr_index, u32 dword_offset) {
         T data{};
         const size_t byte_offset = size_t{dword_offset} * sizeof(u32);
         if (ptr_index != IR::NumScalarRegs && ptr_index != 0xFFFFFFFFu) {

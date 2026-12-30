@@ -541,3 +541,160 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
 - **Change**: The first n entries are bound. The textures of one array are of one type, the type most of its valid entries have: an entry of another type, or none at all, is a placeholder; it is bound to the first texture of the table's type, so that the specialization does not change as textures stream in, and selected by no index (it reads 0, as before).
 - **Test**: `gcn_srt_reads` (`OpenTable`, including an empty entry 0 and a placeholder before the textures). 6.35 is needed for tables whose index is read that way.
 - **Limits**: An index of n or more reads 0. A table indexed by a loop counter that is not understood is still not bound.
+
+### 6.37 Single-wave compute exchanges on Metal
+
+- **File** `ir/passes/lower_wave64_pass.cpp`
+- A workgroup with 33–64 threads has one PS4 wave. Its two SIMD32 subgroups always read scratch pair zero. When WorkgroupAny and WaveAny share the same predicate and publication, both can use the workgroup reduction. This avoids duplicate shared loads. Larger workgroups retain per-wave addressing and reductions.
+- **Test** `TestGcnWaveWaterfall` exercises cross-half exchange on Metal.
+
+### 6.38 Scratch reuse across wave64 exchanges
+
+- **File** `ir/passes/lower_wave64_pass.cpp`
+- Each exchange publishes through a threadgroup barrier. Assign separate slots within a 256-byte budget subject to the profile's shared memory limit. Omit the second barrier when every path back to a slot crosses another publication first. Keep both barriers for the last, shared slot and for a loop that can repeat an exchange directly.
+- A masked first-lane read uses the same subgroup ballot to locate the first lane and to publish the active mask. An empty subgroup reads lane zero.
+- **Test** `TestGcnWaveWaterfall` checks barrier counts and lane results for repeated operations, 48, 64 and 128 threads, and a single available scratch slot.
+
+### 6.39 Relative vector register reads
+
+- **Files** `frontend/translate/vector_alu.cpp`, `ir/passes/constant_propagation_pass.cpp`, `ir/passes/uniform_readfirstlane_pass.cpp`
+- Balance the selects for `V_MOVRELS_B32` and the relative source of `V_MOVRELSD_B32` by testing one offset bit per level. An unsigned range check preserves the VGPR0 fallback. Combine constant AND masks and fold unsigned comparisons when the mask proves the upper bound. This removes inaccessible registers from a masked lookup.
+- A compute waterfall that groups active lanes by equal index and does only one relative read can select directly with each lane's own index. Check the SSA comparison, the saved-EXEC/XOR or compare-and-ANDN2 mask update, the loop edges and all escaping uses. For a separate remaining mask, require the same initial value and back edge as EXEC. Make the repeat condition false only when the scalar temporaries stay inside the loop. Other reads retain normal wave semantics.
+- **Test** `TestGcnWaveWaterfall` in `tests/gnm_metal_test/wave_waterfall.mm` checks a 61-register range with out-of-range indices, both loop forms, and a read of the final M0 that requires the original serial order.
+
+### 6.40 Compact wave64 scratch and first-lane reads
+
+- **File** `ir/passes/lower_wave64_pass.cpp`
+- A private exchange reserves one 32-bit word per subgroup. First-lane reads reserve another row for values. The shared final slot keeps the maximum width so that reuse never overlaps a private slot. The existing scratch budget and loop synchronization rules still apply.
+- Masked first-lane reads select the source address using both active masks and load one value. A missing upper half or two empty masks select the lower half, preserving the lane-zero fallback.
+- **Test** `TestGcnWaveWaterfall` checks all lanes with a 56-byte scratch limit (five barriers, previously six), a 16-byte limit that forces reuse, and a 96-thread group whose final wave lacks an upper half.
+
+### 6.41 Paired first-lane reads and repeated predicates
+
+- **Files** `ir/passes/lower_wave64_pass.cpp`, `ir/passes/constant_propagation_pass.cpp`
+- Two independent first-lane reads in one uniform block can share the ballot, barrier and source address. Only logical ANDs may intervene. EXEC must match by identity or by matching up to two levels of AND operands in order. A third scratch row stores the second value. If that would leave too little room for the reusable final slot, the reads stay separate. Loop synchronization still follows the existing reuse rules.
+- Constant propagation removes nested selects on the same predicate by taking the reachable operand on each arm. It also removes a select when both operands are identical.
+- **Test** `TestGcnWaveWaterfall` checks both arms of a nested select and paired reads in a 96-thread group with one barrier. A 32-byte scratch limit forces separate reads with four barriers.
+
+### 6.42 Consecutive relative register reads
+
+- **File** `ir/passes/uniform_readfirstlane_pass.cpp`
+- Extend the register gather in 6.39 to a nonempty sequence of `V_MOVRELS_B32` instructions. Each lane uses its own index and executes the reads in program order. Every instruction in the body must match. The existing loop shape, mask and scalar liveness checks still apply.
+- **Test** `TestGcnWaveWaterfall` checks two reads across two waves and verifies that a mixed body keeps the original loop.
+
+### 6.43 Command processor shader and vertex descriptor lookups
+
+- **Files** `src/api/gcn_recompiler.cpp`, `src/shader_recompiler/specialization.h`, `src/shader_recompiler/info.h`, `src/shader_recompiler/frontend/fetch_shader.h`, `tools/gcn_test.mm`
+- `gcn_shader_find_compatible_flat` uses the caller's read-only flattened descriptors and the compiled shader's immutable resource layout for compute, fragment and vertex shaders without a fetch program, provided there are no image tables. Resource specialization reads the current descriptors, including image binding counts. The view lives only for the lookup. No cached shader is modified.
+- Vertex fetch programs and tessellation need current user registers, and image table capacity checks read the flattened data in `Info`. These paths keep a private copy. Geometry retains its original lookup.
+- `gcn_shader_fetch_vertex_attrib_sharp` reads the supplied register span directly through the same bounds-checked `ReadUdReg` logic. It no longer copies shader metadata per attribute.
+- **Tests** The native compiler self-test compares flattened and ordinary lookups for cloned and deserialized shaders, checks pixel image variant hits and misses, and redirects a vertex descriptor pointer after compilation.
+
+### 6.44 Narrow barriers for predicated shared memory writes
+
+- **File** `src/shader_recompiler/ir/passes/shared_memory_barrier_pass.cpp`
+- Use `LdsBarrier` for compiler-inserted workgroup barriers in predicated blocks whose only side effects are predicate markers, LDS barriers and ordinary 32-bit LDS writes. This preserves the execution barrier and shared memory ordering while avoiding unnecessary device and texture fences on Metal. Explicit guest barriers, mixed writes, atomics and merge barriers keep their existing handling.
+- **Test** `TestGcnWaveWaterfall` checks all 64 lane results with disjoint and overlapping writes. Both fixtures retain seven workgroup barriers, including two with device scope for the guest barrier and unpredicated read.
+
+### 6.45 Wave64 tile predicates and disjoint shared stores
+
+- **Files** `src/shader_recompiler/ir/passes/lower_wave64_pass.cpp` and `src/shader_recompiler/ir/passes/predicate_wave64_pass.cpp`
+- For split waves, fold unsigned `limit > local_id + offset` when the workgroup bound proves it true. Use a widened sum so a wrapping offset cannot pass the check. A wave or group vote on a constant needs no shared exchange, including when the constant is wrapped in a condition reference.
+- For a single 64-thread workgroup, evaluate short integer address expressions at compile time. Emit one predicated 32-bit LDS store if all 64 addresses are distinct, aligned and in bounds. Keep ordering between stores and the original guest barriers. Unknown addresses, overlapping lanes, atomics, other widths and other group sizes retain the split path.
+- **Test** `TestGcnWaveWaterfall` runs an 8×8 tile with a 288-byte row stride and a 12-byte pixel stride, a linear layout, overlapping writes and a partial mask. It checks every lane and the total and device barrier counts. The tile has four barriers, down from seven. The partial mask with overlapping addresses retains seven.
+
+### 6.46 Reusing a single wave's vote for loop continuation (experiment, reverted, taken up again in 6.50)
+
+- **File** `src/shader_recompiler/ir/passes/lower_wave64_pass.cpp`
+- In a 64-thread workgroup, every lane sees the same `WaveAny` result `w`. The predicate `w && (w ? true : previous)` is exactly `w`, so a second workgroup vote would return the same value. Match only that expression before allocating exchange scratch. Multiple waves can disagree and retain the workgroup vote. Guest barriers are unchanged.
+- **Check** With the graphics rollback as baseline, compute shader `0x232e176d` emits seven Metal `simd_any` calls instead of ten. Seven synthetic Metal runs compared all buffers byte for byte, including partial groups and varying step counts.
+- **Decision** The 128-thread variant compiled identically. On M4 the isolated 64-thread kernel took 29–43% less GPU time, but the second build ran slower in both native 1080p comparisons. Baseline then candidate measured 19.53 and 18.10 FPS. Candidate then baseline measured 17.75 and 16.60 FPS. Keep the existing lowering until gameplay shows a repeatable gain.
+
+### 6.47 Shared memory indices with a constant offset, one-instruction clamp
+
+- **Files** `src/shader_recompiler/backend/spirv/emit_spirv_shared_memory.cpp`, `emit_spirv_instructions.h` and `emit_spirv_floating_point.cpp`
+- The element index of a shared memory access at `base + constant` is emitted as `(base >> n) + (constant >> n)` instead of `(base + constant) >> n`. Accesses then share `base >> n` and the constant becomes part of the address. This is the same index only if the constant is a multiple of the element size and the sum cannot wrap, because GCN addresses wrap at 32 bits. `UpperBound` proves that from the workgroup size, constants and operations that cannot wrap. Everything else (loop phis, loaded values) counts as unbounded and keeps the old form.
+- `FPSaturate32` is `NClamp` (`precise::clamp` in Metal), in place of an integer NaN test, a select and `FClamp`. On an M4 it gives the same bits as the old form for all 2^32 inputs, with and without fast math. `FPIsNan32` keeps its integer test, since fast math folds `isnan()`.
+- **Test** `TestGcnSharedIndex` checks both index forms, an address that wraps, and the clamp of NaN, infinities and ordinary values.
+- **Check** All 70 captured compute shader entries with inputs from three The Last Guardian frames give the same output as before (three that append through atomics compared as sorted sets). On M4 the full-screen filters `0x15efbc100` and `0x15efbcb00` take 27-36% less GPU time in isolation.
+
+### 6.48 One range check per record of a buffer load
+
+- **Files** `src/shader_recompiler/ir/passes/buffer_range_pass.cpp` (new), `resource.h`, `specialization.h`, `info.h`, `ir/reg.h`, `recompiler.cpp`, `backend/spirv/emit_spirv_context_get_set.cpp`, `emit_spirv_instructions.h`, `emit_spirv.cpp`, `spirv_emit_context.*`, `src/api/gcn_recompiler.cpp`, `gcn_shader_cache.cpp` (format 22), and `OpPtrAccessChain` in `externals/sirit`
+- Without robust buffer access every dword of a load had its own check: a select of the index and one of the value. Compute shaders are now specialized on two facts about the size of each V# (`ProvenBufferRange`). A change of the size that changes a fact selects another translation.
+- **Constant addresses** If the size covers all loads at constant addresses (up to 64 KiB), they have no check.
+- **Records** An address is split into a base that is provably a multiple of a power of two (at most 64 bytes) and a constant inside that block. If the size is a multiple of the block, `base + constant` is in range exactly if `base` is, also when the address wraps. One comparison selects a pointer to the record or to 64 zero bytes appended to the flattened user data. The loads use constant offsets from it, which lets the Metal compiler join them. Otherwise the 16-byte block is tried for a longer record, and then the checks per dword stay.
+- Records also apply to buffers the shader writes. The pointer keeps the buffer's `Coherent`, and the loads are `Volatile` in SPIR-V, which makes SPIRV-Cross keep them in place. Without it a load moved past a store, and into loops (+17% on `0x15efb7000`).
+- Not covered: other stages, misaligned V#s, 64-bit loads, bases that are only a multiple of a number that is not a power of two (the product may wrap), and single loads. A shader without flattened user data gets that binding only if it has fewer than 16 buffers.
+- **Test** `TestGcnBufferRange` checks sizes that end between records, inside a record, inside a vector and inside the constant load, a null V#, wrapping addresses, and a store between two loads.
+- **Check** All 70 replayable compute shader entries from three The Last Guardian frames give the same output as before (three that append through atomics compared as sorted sets), with no additional translations. GPU time in isolation on M4: `0x15ef96300` -20%, `0x15efc8200` -18%, `0x15efa0500` -27%, `0x15efc0d00` -4%. `0x15efb7000` takes 0.02 ms (11%) longer when all its dispatches overlap, and 1% longer when they do not.
+
+### 6.49 Fewer wave-wide reads in split wave64 shaders
+
+- **Files** `src/shader_recompiler/ir/passes/wave_uniformity.h`, `uniform_readfirstlane_pass.cpp`, `predicate_wave64_pass.cpp`, `lower_wave64_pass.cpp`, `ir/program.h`, `resource.h`, `info.h`, `specialization.h`, `src/api/gcn_recompiler.cpp` and `gcn_shader_cache.cpp`
+- One `v_readfirstlane` in a loop makes the whole loop run in lock step, with a barrier at every branch. More of these reads are now recognised as reading a value every lane has:
+  - A load from a buffer the shader does not write, at an address that is the same in every lane, also in a shader that writes other buffers. This needs every written guest V# to share no dword with a read-only one (`WrittenBuffersApart`). The V#s of the compiling dispatch decide it, and `Info::needs_buffers_apart` records that the translation relies on it. `StageSpecialization::Compare` then rejects the translation for a dispatch whose V#s overlap, which gets its own conservative one. The comparison is by guest address, like the renderer's hazard tracking: a dispatch that writes and reads the same direct memory through two virtual mappings is not recognised.
+  - A value computed from invocation ids whose lane-dependent bits are shifted or masked out (`LaneBitsOf`), such as the 32 pixel tile of an 8×8 group, `(group * 8 + local) >> 5`. A carry out of the lane bits counts as lane dependent.
+- After such a read is removed, constants are propagated and unused values dropped before predication. A compare mask spilled to a VGPR lane needs the whole wave only if something still reads that lane (`LaneWriteIsRead`).
+- A region that loses its last wave-wide operation this way stays predicated when scalar state written in it is read after it, because a half with no lane in the region would miss the write.
+- **Test** `TestGcnWaveWaterfall` covers V#s that are adjacent and that overlap by one dword (barriers, results, and which dispatches the translation and its cached copy accept), lane bits with and without a carry, a spilled mask that is and is not read, and a scalar read after its scope. Each case fails when its check is removed.
+
+### 6.50 Order of shared stores without a common address
+
+- **Files** `src/shader_recompiler/ir/passes/predicate_wave64_pass.cpp`, `shared_memory_barrier_pass.cpp` and `ir/program.h`
+- Extends 6.45. The address evaluation also uses the conditions of the ifs around a store, so lanes that never store do not count as overlapping, and understands logical right shifts. The barrier between two consecutive stores is left out when the addresses of all stores since the last barrier are known and no two lanes write the same one. A lane's own stores keep program order. Barriers next to loads are unchanged.
+- **Test** `TestGcnWaveWaterfall` covers stores to a neighbour lane's address, stores of the even lanes only, and stores of both halves to one address.
+
+### 6.51 One vote for a single wave
+
+- **File** `src/shader_recompiler/ir/passes/lower_wave64_pass.cpp`
+- Section 6.46 again. In a 64-thread workgroup a `WorkgroupAny` of `w` or `w && (w ? true : other)`, where `w` is a `WaveAny`, is `w`. The value was exchanged already, so both halves take the same branch.
+- **Test** `TestGcnWaveWaterfall` runs a loop left at its top with one wave (two barriers, three without the rule) and with two waves that leave it in different iterations (three).
+- **Check** On M4, with captured dispatches of The Last Guardian and the baseline compiler plus this rule only, `0x15ef96300` (pgm hash `0x232e176d`) took 22% less GPU time and `0x15ef7df00` 6%. The earlier whole-game comparison was not controlled for temperature.
+
+### 6.52 `a && (a ? x : y)`
+
+- **File** `src/shader_recompiler/ir/passes/constant_propagation_pass.cpp`
+- `a && (a ? x : y)` is `a && x`, and `a || (a ? x : y)` is `a || y`, for any operands; a condition reference around either is looked through. The structurizer writes this for loop conditions. `LowerWaveOpsPass` then needs fewer votes: `0x15ef7df00` has 7 threadgroup barriers instead of 13.
+- **Check** With 6.47 to 6.52 together, 67 of 70 replayable compute shader entries from three The Last Guardian frames give byte-identical output; the other three append through atomics and vary between runs of the same code. GPU time on M4 with the dispatches of a shader overlapping, old to new: `0x15ef96300` 1.80 to 0.32 ms, `0x15efc8200` 1.28 to 0.76 ms, `0x15ef99700` 0.19 to 0.05 ms, `0x15ef9c700` 0.12 to 0.05 ms, `0x15efbcb00` 0.43 to 0.31 ms, `0x15efc0d00` 1.32 to 1.25 ms.
+- **Tried, not merged** A pass that merges the two phis a predicated loop keeps per register gained 35% on `0x15ef96300` alone, and nothing once 6.49 had removed that shader's predication.
+
+### 6.53 Uniform values below the depth limit of the lane bit walk
+
+- **File** `src/shader_recompiler/ir/passes/wave_uniformity.h`
+- Extends 6.49. `LaneBitsOf` follows an expression six levels down and took everything below for lane dependent, also a value `IsUniform` had already decided to be the same in every lane. The 32 pixel tile of a compute shader that takes its 8×8 block from a list in a buffer, `((list[group] & 0xffff) * 8 + local) >> 5`, was therefore read with `v_readfirstlane`, and so was everything looked up with it: the tile's light count and each light index. The light loops ran in lock step with three barriers per light. At the limit the walk now asks for the decision `IsUniform` made. A value it has not decided stays lane dependent.
+- **Test** `TestGcnWaveWaterfall` shifts the lane bits out of an expression longer than the limit (no barrier; one without the rule) and out of an equally long one that depends on the lane (one barrier, first lane's value).
+- **Check** The tile lighting shaders `0x15efce000` and `0x15efcd000` of The Last Guardian have no threadgroup barrier left, down from nine. In isolation on M4 `0x15efce000` takes 0.60 ms instead of 1.00 ms, with byte-identical output. `0x15efcd000` has no groups in the captured frames; with 14720 forced on its captured inputs it takes 0.56 ms instead of 0.85 ms and old and new code write the same bytes. No other of the 78 captured shader entries changes.
+
+### 6.54 Constant blocks for buffers read at constant addresses
+
+- **Files** `src/shader_recompiler/ir/passes/buffer_range_pass.cpp`, `resource.h`, `recompiler.cpp`, `backend/spirv/spirv_emit_context.cpp`, `src/api/gcn_msl.cpp`
+- A guest buffer whose every access is a load at a constant address proven to lie inside the V# (6.48), in a shader that writes no buffer, is declared as a uniform block of the size those loads need. SPIRV-Cross then puts it in Metal's `constant` address space, and the host compiler reads it once per dispatch or draw instead of once per thread and block. Not in vertex shaders: reading ahead costs a little per draw.
+- **Check** On M4, 42 compute shaders of one captured frame 11.13 to 10.70 ms; output byte-identical.
+
+### 6.55 Shorter exact 1/x, rsqrt and sqrt
+
+- **File** `src/api/gcn_msl.cpp`
+- Without fast math these take 10, 13 and 14 ALU instructions on Apple GPUs. The fast estimate with one correction step and a selection for the inputs the step cannot handle takes 4, 8 and 7.
+- **Check** The same bits for all 2^32 inputs (NaN as NaN), compared exhaustively on M4. Other Apple GPUs were not compared.
+
+### 6.56 Quad votes in place of wave votes in pixel shaders
+
+- **Files** `frontend/translate/scalar_alu.cpp`, `translate.cpp`, `translate.h`, `ir/ir_emitter.*`, `ir/opcodes.inc`, `backend/spirv/emit_spirv_warp.cpp`, `externals/sirit`
+- `s_wqm_b64` of a live mask asks the lanes of the quad (`quad_any`) and needs no ballot. A branch over `s_wqm_b64 exec, mask` is recognised also with scalar loads scheduled in front of it: they do not depend on EXEC.
+
+### 6.57 Cube images sampled as cubes
+
+- **Files** `ir/passes/shader_info_collection_pass.cpp`, `backend/spirv/emit_spirv_image.cpp`, `spirv_emit_context.*`, `resource.h`, `specialization.h`, `include/gcn_recompiler.h`, `src/api/gcn_shader_cache.cpp` (format 23)
+- The filter of a GCN cube sample goes on over the edge of a face into the next one. As a 2D array of faces it ended there, which showed as lines along the edges of a sky box. An image whose every use is such a sample or a size query is declared as a cube array and sampled by direction; fetches, gathers, texel offsets, derivatives and depth comparisons keep the 2D array.
+- **Test** `tests/gnm_metal_test/cube_edges.mm`
+
+### 6.58 Halves rounded toward zero
+
+- **Files** `backend/spirv/emit_spirv_bitwise_conversion.cpp`, `ir/passes/lower_buffer_format_to_raw.cpp`, `frontend/translate/vector_alu.cpp`
+- `v_cvt_pkrtz_f16_f32` and float to half conversions of typed buffer stores round toward zero as on the console; the host rounds to nearest. A half that grew in magnitude is stepped back by one, which also turns a finite value that became infinity into 65504.
+
+### 6.59 Descriptors read in one piece
+
+- **File** `ir/passes/flatten_extended_userdata_pass.cpp`
+- The resource table walk copies the consecutive dwords of a descriptor with one read. The observer still sees every dword and joins the ranges as before.

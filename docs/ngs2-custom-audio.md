@@ -16,13 +16,21 @@ or behaviorally equivalent on PS4. The FX2 control callback is not supported.
 The custom submixer reverb is an allocation-free, preallocated software model with early
 reflections and comb/allpass delay stages, using I3DL2-style parameters. Its DSP is an approximation
 based on the same PS5 reference; PS4-specific rendering behavior has not been established. Standalone
-reverb racks (`0x2001`) use the same model with `PS4_NGS2_REVERB=1`; by default they stay silent.
+reverb racks (`0x2001`) use the same model with `PS4_NGS2_REVERB=1`; by default they stay silent. The Last
+Guardian needs the switch, not only for its echoes: it sends most of its mix through such a rack, with a wet
+level of 0 and a dry level of 1. New parameters do not cut off the tail that sounds. A rack with a wet level
+of 0 costs next to nothing, nor does a channel without sound once its tail is inaudible (-140 dB).
 
 The custom submixer delay module (`0x1d`) has up to 8 taps, feedback into the line, an optional
 one-pole low pass on the delayed signal, and per-channel input levels. The LFE and the channels in
 the parameter's mask get the dry level and no delayed part. Tap times are taken as milliseconds;
 the first 16 parameter sets are logged, so that a title can show whether that is right. A loop gain
 over 1 is held just under it. `PS4_NGS2_DELAY=0` restores the silent rack.
+
+The custom submixer module `0x1c` is not modelled: its bus passes unchanged, and this is logged once. Its
+48-byte parameter block (`0x40001c00`) looks like a chorus, but the meaning of the fields is not known.
+Before, a rack with this module was refused, which silenced every bus patched into it. In The Last
+Guardian these are the loudest ones: with peaks up to 0.17 on them, 0.009 reached the output.
 
 Waveform type `0x1C` is VAG, including HE-VAG (`ps4_vag.h`): a predictor index of 7 bits, whose high
 half is in the frame's second byte, and 4 history samples. `PS4_NGS2_VAG=0` makes such voices silent.
@@ -58,3 +66,26 @@ Tracing adds processing and logging on the audio thread; leave it disabled durin
 The native NGS2 harness covers FX2 lifecycle and process callbacks, callback errors, render-time
 allocations, and custom reverb dry/wet behavior. These tests do not verify audible output in Pang
 Adventures; that still requires an in-game run.
+
+## Using the console's own libSceNgs2
+
+`ps4-recomp build --system-module libSceNgs2.sprx …` recompiles the PS4's own mixer into the game and
+uses it instead of this HLE. The project does not ship the file: it has to be a decrypted copy from the
+user's own console, and neither the file nor a game built with it may be distributed.
+
+- Every NID the library exports is bound to its code, for calls and for addresses taken as data. The
+  other system libraries stay HLE; ATRAC9 is still decoded by `libSceAjm`.
+- `sceSysmoduleLoadModule` runs the library's `DT_INIT`, which calls its `module_start`. That stores
+  the game's SDK version, which the library reads later. For this library `DT_INIT` is at address 0.
+- The functions it needs from `libSceLibcInternal` come from the game's `libc.prx`. `sincosf`, which
+  that module lacks, is a host shim and may differ from the console's in the last bit.
+- None of the `PS4_NGS2_*` switches has an effect: they belong to the HLE.
+- The guest image contains the library, so an executable only runs with the `guest_image.bin` of its
+  own build.
+
+Checked with The Last Guardian (CUSA03627 01.00) and the library of firmware 9.00: all its reachable
+instructions are supported, and all of its imports are resolved. In a scripted run the audio thread
+spent 13.3% of its time in the library, about 0.7 ms for each 256-sample grain; the HLE took 0.28 to
+0.50 ms without the title's user effects, which the library does run. No grain was late. The output has
+the same course as that of the HLE, with about 2 dB less below 200 Hz. It has not been compared with a
+recording from a console.

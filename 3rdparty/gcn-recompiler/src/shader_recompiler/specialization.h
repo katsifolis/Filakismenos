@@ -37,10 +37,11 @@ struct BufferSpecialization {
     u32 misalign : 2;
     AmdGpu::CompMapping dst_select{};
     AmdGpu::NumberConversion num_conversion{};
+    BufferRange range{}; // PS4Recomp: range checks the size of the V# makes unnecessary
 
     bool operator==(const BufferSpecialization& other) const {
         return stride == other.stride && is_formatted == other.is_formatted &&
-               misalign == other.misalign &&
+               misalign == other.misalign && range == other.range &&
                swizzle_enable == other.swizzle_enable &&
                (!is_formatted ||
                 (data_format == other.data_format && num_format == other.num_format &&
@@ -161,6 +162,7 @@ struct CustomBorder {
 struct SamplerSpecialization {
     u8 force_unnormalized : 1;
     u8 force_degamma : 1;
+    u8 disable_cube_wrap : 1; // PS4Recomp: FindCubeImages
     // PS4Recomp: the raw S# LOD_BIAS field, with Profile::needs_sampler_lod_bias only (the
     // shader adds it then); 0 otherwise, so other hosts do not specialize on it
     u16 lod_bias;
@@ -194,15 +196,21 @@ struct StageSpecialization {
     // PS4Recomp: the entry-count bucket (ImageTableBucket) of every bound of every T# table
     // (Info::image_tables), in order: the entries the SRT program copies depend on it
     SmallVector<u8, 8> image_tables;
+    // PS4Recomp: WrittenBuffersApart for these descriptors (compute only)
+    bool buffers_apart{};
     Backend::Bindings start{};
 
     StageSpecialization() = default;
-    StageSpecialization(const Info& info_, RuntimeInfo runtime_info_, const Profile& profile_,
+    StageSpecialization(const Info& info_, const RuntimeInfo& runtime_info_, const Profile& profile_,
                         Backend::Bindings start_)
+        : StageSpecialization(info_, runtime_info_, profile_, start_, info_) {}
+
+    StageSpecialization(const Info& info_, const RuntimeInfo& runtime_info_, const Profile& profile_,
+                        Backend::Bindings start_, const auto& descriptors)
         : info{&info_}, runtime_info{runtime_info_}, start{start_} {
         if (info_.sw_stage == SwStage::Vertex && Gcn::ParseFetchShader(info_, fetch_shader_data)) {
             // Specialize shader on VS input number types to follow spec.
-            ForEachSharp(vs_attribs, fetch_shader_data.attributes,
+            ForEachSharp(info_, vs_attribs, fetch_shader_data.attributes,
                          [this](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
                              using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
                              if (const auto step_rate = desc.GetStepRate();
@@ -222,11 +230,12 @@ struct StageSpecialization {
             inlined_fetch_hash = Gcn::InlinedFetchShaderHash(info_);
         }
         u32 binding{};
-        ForEachSharp(binding, buffers, info->buffers,
+        ForEachSharp(descriptors, binding, buffers, info->buffers,
                      [](auto& spec, const auto& desc, AmdGpu::Buffer sharp) {
                          spec.stride = sharp.GetStride();
                          spec.misalign = desc.buffer_type == BufferType::Guest
                                              ? u32(sharp.base_address & 3) : 0;
+                         spec.range = ProvenBufferRange(desc, sharp);
                          spec.is_formatted = desc.is_formatted;
                          spec.swizzle_enable = sharp.swizzle_enable;
                          if (spec.is_formatted) {
@@ -240,28 +249,31 @@ struct StageSpecialization {
                              spec.element_size = sharp.element_size;
                          }
                      });
-        ForEachSharp(binding, images, info->images,
+        buffers_apart = info->hw_stage == HwStage::Compute &&
+                        WrittenBuffersApart(info->buffers, descriptors);
+        ForEachSharp(descriptors, binding, images, info->images,
                      [&](auto& spec, const auto& desc, AmdGpu::Image sharp) {
                          FillImageSpecialization(spec, desc, sharp);
-                         spec.num_bindings = desc.NumBindings(*info);
+                         spec.num_bindings = desc.NumBindings(descriptors);
                      });
-        ForEachSharp(binding, fmasks, info->fmasks,
+        ForEachSharp(descriptors, binding, fmasks, info->fmasks,
                      [](auto& spec, const auto& desc, AmdGpu::Image sharp) {
                          spec.width = sharp.width;
                          spec.height = sharp.height;
                      });
-        ForEachSharp(samplers, info->samplers,
+        ForEachSharp(descriptors, samplers, info->samplers,
                      [&](auto& spec, const auto& desc, AmdGpu::Sampler sharp) {
                          spec.border = CustomBorder{sharp, runtime_info.ta_bc_base};
                          spec.force_unnormalized = sharp.force_unnormalized;
                          spec.force_degamma = sharp.force_degamma;
+                         spec.disable_cube_wrap = sharp.disable_cube_wrap;
                          spec.lod_bias =
                              profile_.needs_sampler_lod_bias ? u16(sharp.lod_bias.Value()) : 0;
                      });
         for (const auto& table : info->image_tables) {
             for (u32 i = 0; i < table.num_bounds; ++i) {
                 image_tables.push_back(
-                    ImageTableBucket(table.bounds[i].Entries(info->flattened_ud_buf.data())));
+                    ImageTableBucket(table.bounds[i].Entries(descriptors.flattened_ud_buf.data())));
             }
         }
 
@@ -274,10 +286,10 @@ struct StageSpecialization {
         }
     }
 
-    void ForEachSharp(auto& spec_list, auto& desc_list, auto&& func) {
+    void ForEachSharp(const auto& descriptors, auto& spec_list, auto& desc_list, auto&& func) {
         for (const auto& desc : desc_list) {
             auto& spec = spec_list.emplace_back();
-            const auto sharp = desc.GetSharp(*info);
+            const auto sharp = desc.GetSharp(descriptors);
             if (!sharp) {
                 continue;
             }
@@ -285,10 +297,10 @@ struct StageSpecialization {
         }
     }
 
-    void ForEachSharp(u32& binding, auto& spec_list, auto& desc_list, auto&& func) {
+    void ForEachSharp(const auto& descriptors, u32& binding, auto& spec_list, auto& desc_list, auto&& func) {
         for (const auto& desc : desc_list) {
             auto& spec = spec_list.emplace_back();
-            const auto sharp = desc.GetSharp(*info);
+            const auto sharp = desc.GetSharp(descriptors);
             if (!sharp) {
                 binding++;
                 continue;
@@ -312,6 +324,11 @@ struct StageSpecialization {
         }
 
         if (runtime_info != other.runtime_info) {
+            return false;
+        }
+
+        // `this` is the translated shader's, `other` the dispatch's
+        if (info->needs_buffers_apart && !other.buffers_apart) {
             return false;
         }
 

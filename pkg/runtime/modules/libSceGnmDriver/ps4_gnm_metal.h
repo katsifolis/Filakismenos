@@ -39,6 +39,11 @@ int32_t ps4_gnm_metal_process_compute_packets(GuestContext *ctx, const uint32_t 
 // still wait (they point into the old ring).
 void ps4_gnm_metal_reset_compute_queue(uint32_t queue_slot);
 
+// Raises an end-of-pipe interrupt the driver itself owes for the command buffers submitted before (the
+// title's packets raise theirs in stream order): now, or, with the command processor on its own thread
+// (ps4draw::CpThread), once the GPU has completed them.
+void ps4_gnm_metal_raise_after_submits(uint32_t irq_id);
+
 // Presentation hook for libSceVideoOut: if the display buffer at `addr` was rendered by the GPU,
 // present it from the Metal texture (returns 1); returns 0 if the caller must present from guest
 // memory instead (all GPU work has then completed). tiling_mode/pixel_format as given to

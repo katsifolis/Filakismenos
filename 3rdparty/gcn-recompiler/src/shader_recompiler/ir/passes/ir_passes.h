@@ -71,6 +71,8 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& sharp
                           const Profile& profile, u64 ta_bc_base,
                           const IR::BlockList& post_order);
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile);
+// PS4Recomp (buffer_range_pass.cpp): finds the buffer loads one range check, or none, is enough for.
+void BufferRangePass(IR::Program& program, const Profile& profile);
 void LowerBufferFormatToRaw(IR::Program& program);
 void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info);
 void LowerFp64ToFp32(IR::Program& program);

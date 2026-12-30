@@ -54,6 +54,76 @@ static void Clear(id<MTLCommandQueue> queue, id<MTLTexture> t, double r, double 
     [cb waitUntilCompleted];
 }
 
+static void CheckTargetUsage(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    std::vector<uint8_t> memory(1 << 20);
+    TextureCache cache(device, queue, memory.data(), memory.size());
+    ColorTarget color = Target(256, 256);
+    id<MTLTexture> rt = cache.GetColorTarget(color, false);
+    Check(rt && rt.storageMode == MTLStorageModePrivate && rt.allowGPUOptimizedContents &&
+          rt.compressionType == MTLTextureCompressionTypeLossless &&
+          rt.usage == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead), "lossless target usage");
+    Clear(queue, rt, 1, 0, 1);
+    ImageDesc img;
+    img.valid = true;
+    img.address = color.address;
+    img.width = img.pitch = img.height = 256;
+    img.type = ImageType::Color2D;
+    img.mtl_texture_type = MTLTextureType2D;
+    img.dfmt = color.dfmt;
+    img.nfmt = NumberFormat::Srgb;
+    img.pixel = GetPixelFormat(img.dfmt, img.nfmt);
+    cache.EnsureColorTargetUsage(img, false);
+    Check(cache.GetTexture(img).parentTexture == rt, "sRGB sampling replaced the target");
+    ImageDesc smaller = img;
+    smaller.width = smaller.height = 128;
+    cache.EnsureColorTargetUsage(smaller, true);
+    Check(cache.FindColorTarget(img.address) == rt, "smaller storage image upgraded the target");
+
+    img.dfmt = DataFormat::Format32;
+    img.nfmt = NumberFormat::Uint;
+    img.pixel = GetPixelFormat(img.dfmt, img.nfmt);
+    cache.EnsureColorTargetUsage(img, false);
+    id<MTLTexture> backing = cache.FindColorTarget(img.address);
+    Check(backing != rt && (backing.usage & MTLTextureUsagePixelFormatView), "late format upgrade");
+    id<MTLTexture> view = cache.GetTexture(img);
+    Check(view && view.parentTexture == backing &&
+          !(view.usage & MTLTextureUsageShaderWrite), "format reinterpretation usage");
+    cache.EnsureColorTargetUsage(img, false);
+    Check(cache.GetTexture(img) == view, "repeated sample replaced the view");
+
+    img.dfmt = color.dfmt;
+    img.nfmt = color.nfmt;
+    img.pixel = GetPixelFormat(img.dfmt, img.nfmt);
+    cache.EnsureColorTargetUsage(img, true);
+    Check(cache.FindColorTarget(img.address).usage & MTLTextureUsageShaderWrite, "late storage upgrade");
+    id<MTLTexture> storage = cache.GetStorageTexture(img);
+    Check(storage && (storage.usage & MTLTextureUsageShaderWrite) && cache.GetStorageTexture(img) == storage,
+          "storage upgrade repeated or missing");
+    id<MTLBuffer> out = [device newBufferWithLength:256 * 256 * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:storage sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(256, 256, 1) toBuffer:out destinationOffset:0
+ destinationBytesPerRow:1024 destinationBytesPerImage:256 * 1024];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    Check(cb.status == MTLCommandBufferStatusCompleted, "target readback failed");
+    for (unsigned i = 0; i < 256 * 256; ++i)
+        Check(((const uint32_t*)out.contents)[i] == 0xffff00ff, "usage upgrade changed pixels");
+
+    color.address += 256 * 1024;
+    rt = cache.GetColorTarget(color, false, true, false, nullptr, true);
+    Check(rt && (rt.usage & MTLTextureUsagePixelFormatView), "missing same-draw format usage");
+    color.address += 256 * 1024;
+    rt = cache.GetColorTarget(color, false);
+    color.num_slices = 2;
+    id<MTLTexture> grown = nil;
+    id<MTLTexture> array = cache.GetColorTarget(color, false, true, false, &grown);
+    Check(grown == rt && array.arrayLength == 2 && (array.usage & MTLTextureUsagePixelFormatView),
+          "array growth lost the original texture or view usage");
+}
+
 int main() {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -62,6 +132,7 @@ int main() {
             return 77;
         }
         id<MTLCommandQueue> queue = [device newCommandQueue];
+        CheckTargetUsage(device, queue);
         std::vector<uint8_t> memory(1 << 20);
         TextureCache cache(device, queue, memory.data(), memory.size());
 
@@ -90,9 +161,17 @@ int main() {
         image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
         image.mtl_texture_type = MTLTextureType2D;
 
-        for (int round = 0; round < 2; ++round) {
+        for (int round = 0; round < 3; ++round) {
+            if (round == 2) {
+                image.dfmt = DataFormat::Format32;
+                image.nfmt = NumberFormat::Uint;
+                image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
+            }
             id<MTLTexture> t = cache.GetTexture(image);
             Check(t != nil && t.width == 24 && t.height == 32, "sampled texture missing");
+            Check(t.parentTexture && t.pixelFormat == image.pixel.mtl_format &&
+                  bool(t.parentTexture.usage & MTLTextureUsagePixelFormatView) == (round == 2),
+                  "alias copy format usage does not match the sampled view");
             id<MTLBuffer> out = [device newBufferWithLength:24 * 32 * 4 options:MTLResourceStorageModeShared];
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -108,7 +187,8 @@ int main() {
                   "a prefix row did not read the newer target's current contents");
             Check(px[(20 * 24 + 7) * 4] == 255 && px[(20 * 24 + 7) * 4 + 1] == 0,
                   "a row past the prefix did not keep the covering target");
-            // the prefix target changes: the next read must see it
+            // Change the prefix once, then reinterpret the same contents.
+            if (round != 0) continue;
             probe_tex = cache.GetColorTarget(probe, false);
             Clear(queue, probe_tex, 0, 0, 1);
         }

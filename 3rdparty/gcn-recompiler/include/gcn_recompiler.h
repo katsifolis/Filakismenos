@@ -586,6 +586,9 @@ typedef struct gcn_image_binding {
      * copies from a table the shader indexes at run time; UINT32_MAX (both) for other images.
      * Entries that hold no T# Metal can create fetch as false (gcn_shader_fetch_image_sharp). */
     uint32_t table, table_entry;
+    /* a cube image (view_type 11) declared as a cube array, not as a 2D array of faces: bind a
+     * MTLTextureTypeCubeArray view */
+    bool is_cube;
 } gcn_image_binding;
 
 /* A T# table a shader indexes at run time (dword i of the T# at dword first + i + stride *
@@ -659,7 +662,10 @@ GCN_API bool gcn_shader_get_vertex_attrib(const gcn_shader* s, uint32_t index,
  * buf_offsets: per buffer_slot byte offset (only with profile.needs_buffer_offsets).
  * buf_sizes: per buffer_slot size in bytes of guest buffers (V# num_records, times stride if
  * non-zero) - accesses at/after it are dropped (stores/atomics) or read as 0, like GCN does.
- * Only with profile.needs_buffer_bounds_checks; 0 = every access out of range. */
+ * Only with profile.needs_buffer_bounds_checks; 0 = every access out of range.
+ * Compute shaders are specialized on what the V# size proves about their loads and then check less:
+ * bind at least 64 KiB of zeros for a V# that cannot be bound, and push the V# size itself (instead
+ * of an "unbounded" one, a multiple of 64 bytes that is at least 64 KiB). */
 #define GCN_MAX_BUFFERS 56
 typedef struct gcn_push_data {
     float xoffset, yoffset, xscale, yscale;

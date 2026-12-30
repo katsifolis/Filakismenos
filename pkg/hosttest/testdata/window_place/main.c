@@ -89,7 +89,8 @@ int main(void) {
     assert(ps4_background_mode(NULL) == PS4_BG_NONE);
     assert(ps4_background_mode("1") == PS4_BG_DESKTOP && ps4_background_mode("") == PS4_BG_DESKTOP);
     assert(ps4_background_mode("visible") == PS4_BG_VISIBLE);
-    printf("[+] PS4_BACKGROUND_WINDOW: unset, desktop level, visible\n");
+    assert(ps4_background_mode("active") == PS4_BG_ACTIVE);
+    printf("[+] PS4_BACKGROUND_WINDOW: unset, desktop level, visible, active\n");
 
     printf("[window-place] all passed\n");
     return 0;

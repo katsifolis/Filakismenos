@@ -7,6 +7,7 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/microinstruction.h"
+#include "shader_recompiler/ir/operand_helper.h"
 #include "shader_recompiler/ir/patch.h"
 #include "shader_recompiler/runtime_info.h"
 
@@ -64,7 +65,60 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     }
 }
 
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+// PS4Recomp: the element count a load of `bytes` is checked against; none if its address is a
+// constant known to be in range (BufferRange::const_in_range).
+static Id LoadLimit(const EmitContext::BufferDefinition& buffer, const IR::Inst* inst,
+                    PointerSize size, u32 bytes) {
+    const IR::Value address = inst->Arg(IR::LoadBufferArgs::Address);
+    if (address.IsImmediate() &&
+        (u64{address.U32()} << u32(size)) + bytes <= buffer.const_bytes) {
+        return {};
+    }
+    return buffer.Size(size);
+}
+
+// PS4Recomp: element `i` of a load flagged by BufferRangePass, whose address is the sum of a record
+// of the buffer and a constant inside of it. One check picks the record, or the record of zeros
+// behind the user data if it is past the end; all loads of the record then go through one pointer.
+static Id LoadBufferRecord(EmitContext& ctx, const IR::Inst* inst, u32 handle, PointerType alias,
+                           PointerSize size, Id type, u32 i) {
+    const IR::Inst* const address = inst->Arg(IR::LoadBufferArgs::Address).Inst();
+    const Id base = ctx.Def(address->Arg(0));
+    const auto& buffer = ctx.buffers[handle];
+    const auto [id, pointer_type] = buffer.Alias(alias);
+    auto& last = ctx.last_record;
+    if (last.handle != handle || last.alias != alias || last.base.value != base.value ||
+        last.label.value != ctx.last_label.value) {
+        const Id zeros = ctx.buffers[ctx.flatbuf_index].Alias(alias).id;
+        const u32 zeros_at = (ctx.info.zero_record_dw << 2) >> u32(size);
+        const Id in_range = ctx.OpULessThan(ctx.U1[1], base, buffer.Size(size));
+        last = {handle, alias, base, ctx.last_label,
+                ctx.OpSelect(pointer_type, in_range,
+                             ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, base),
+                             ctx.OpAccessChain(pointer_type, zeros, ctx.u32_zero_value,
+                                               ctx.ConstU32(zeros_at)))};
+        if (ctx.info.buffers[handle].is_written && buffer.is_coherent) {
+            ctx.Decorate(last.pointer, spv::Decoration::Coherent); // like the buffer itself
+        }
+    }
+    // A constant offset from the pointer, not a sum of indices (which may wrap around): the host
+    // compiler sees that the loads are adjacent and joins them.
+    const u32 offset = address->Arg(1).U32() + i;
+    const Id pointer = ctx.OpPtrAccessChain(pointer_type, last.pointer, ctx.ConstU32(offset));
+    // SPIRV-Cross would repeat a bare load wherever its value is used: inside a loop, or past a
+    // store it cannot relate to the pointer. Volatile makes it a variable at the place of the
+    // guest's load, like the select of a check does (the MSL has no other trace of it).
+    return ctx.OpLoad(type, pointer, spv::MemoryAccessMask::Volatile);
+}
+
+static bool IsRecordLoad(const IR::Inst* inst) {
+    return inst->Flags<IR::BufferInstInfo>().record != 0;
+}
+
+Id EmitReadConstBuffer(EmitContext& ctx, IR::Inst* inst, u32 handle, Id index) {
+    if (IsRecordLoad(inst)) {
+        return LoadBufferRecord(ctx, inst, handle, PointerType::U32, PointerSize::B32, ctx.U32[1], 0);
+    }
     const auto& buffer = ctx.buffers[handle];
     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         index = ctx.OpIAdd(ctx.U32[1], index, offset);
@@ -74,7 +128,7 @@ Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
     // (EmitLoadBufferB32xN). Without the check a Metal shader reads whatever follows the buffer:
     // Uncharted 4's tiled lighting takes its per-tile light count this way, and a count read
     // past the end of the count array made its loop run for seconds (GPU watchdog).
-    const Id size = buffer.Size(PointerSize::B32);
+    const Id size = LoadLimit(buffer, inst, PointerSize::B32, 4);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, ctx.ClampIndex(index, size))};
     return ctx.ZeroIfOutOfBounds(ctx.U32[1], ctx.u32_zero_value, ctx.OpLoad(ctx.U32[1], ptr), index, size);
 }
@@ -433,6 +487,14 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
 
 template <u32 N, PointerType alias>
 static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+    if (IsRecordLoad(inst)) {
+        const auto& types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
+        boost::container::static_vector<Id, N> ids;
+        for (u32 i = 0; i < N; i++) {
+            ids.push_back(LoadBufferRecord(ctx, inst, handle, alias, PointerSize::B32, types[1], i));
+        }
+        return N == 1 ? ids[0] : ctx.OpCompositeConstruct(types[N], ids);
+    }
     const auto& spv_buffer = ctx.buffers[handle];
     if (const Id offset = spv_buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
@@ -440,7 +502,7 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
     const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
     const auto [id, pointer_type] = spv_buffer.Alias(alias);
 
-    const Id size = spv_buffer.Size(PointerSize::B32);
+    const Id size = LoadLimit(spv_buffer, inst, PointerSize::B32, N * 4);
     const Id zero = alias == PointerType::U32 ? ctx.u32_zero_value : ctx.ConstF32(0.0f);
     const auto load_dword = [&](Id index) {
         const Id ptr = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, ctx.ClampIndex(index, size));
@@ -478,12 +540,15 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
 }
 
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+    if (IsRecordLoad(inst)) {
+        return LoadBufferRecord(ctx, inst, handle, PointerType::U8, PointerSize::B8, ctx.U8, 0);
+    }
     const auto& spv_buffer = ctx.buffers[handle];
     if (const Id offset = spv_buffer.Offset(PointerSize::B8); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U8);
-    const Id size = spv_buffer.Size(PointerSize::B8);
+    const Id size = LoadLimit(spv_buffer, inst, PointerSize::B8, 1);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value,
                                    ctx.ClampIndex(address, size))};
     const Id result{ctx.OpLoad(ctx.U8, ptr)};
@@ -491,6 +556,9 @@ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
 }
 
 Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+    if (IsRecordLoad(inst)) {
+        return LoadBufferRecord(ctx, inst, handle, PointerType::U16, PointerSize::B16, ctx.U16, 0);
+    }
     const auto& spv_buffer = ctx.buffers[handle];
     if ((spv_buffer.misalign & 1) != 0) {
         // PS4Recomp: the buffer starts at an odd byte of the bound dword (a vertex V# at an odd
@@ -515,7 +583,7 @@ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U16);
-    const Id size = spv_buffer.Size(PointerSize::B16);
+    const Id size = LoadLimit(spv_buffer, inst, PointerSize::B16, 2);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value,
                                    ctx.ClampIndex(address, size))};
     const Id result{ctx.OpLoad(ctx.U16, ptr)};

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <array>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include "shader_recompiler/frontend/instruction.h"
 #include "shader_recompiler/info.h"
@@ -38,6 +40,12 @@ struct Program {
     // the wave's scalar state: predicate_wave64_pass.cpp writes them for the whole wave.
     std::unordered_set<const Inst*> lane_mask_phis;
     std::unordered_set<u64> scalar_mask_vregs;
+    // PS4Recomp: blocks UniformReadFirstLanePass removed a v_readfirstlane from
+    std::unordered_set<const Block*> resolved_lane_reads;
+    // PS4Recomp (predicate_wave64_pass.cpp): 32-bit workgroup memory stores of a single wave with
+    // the address each lane writes, no two lanes the same one. NoStore: the lane never stores.
+    static constexpr u32 NoStore = ~0u;
+    std::unordered_map<const Inst*, std::array<u32, 64>> disjoint_stores;
     Info& info;
 };
 

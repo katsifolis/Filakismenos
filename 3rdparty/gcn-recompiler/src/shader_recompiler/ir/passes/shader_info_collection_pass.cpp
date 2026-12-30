@@ -137,6 +137,7 @@ void Visit(Info& info, const IR::Inst& inst) {
         info.has_storage_images = true;
         break;
     case IR::Opcode::QuadBroadcast:
+    case IR::Opcode::QuadAny:
         info.uses_group_quad = true;
         break;
     case IR::Opcode::Shuffle:
@@ -210,6 +211,45 @@ void Visit(Info& info, const IR::Inst& inst) {
     }
 }
 
+// PS4Recomp: a GCN sample of a cube image names its face and the position on it, but the filter goes
+// on over the edge into the next face, whatever the S#'s clamp modes (DISABLE_CUBE_WRAP, which no
+// known game sets, ends it at the edge). A 2D array of the faces ends at the edge, or wraps to the
+// face's opposite edge with a repeating S#: lines along the edges of a sky box. So an image whose
+// every use is such a sample (or a size query) is declared as a cube array and sampled by direction.
+// The others stay 2D arrays of faces: fetches (SPIR-V has none from a cube), gathers, texel offsets,
+// derivatives (they are given on the face) and depth comparisons.
+static void FindCubeImages(IR::Program& program) {
+    Info& info = program.info;
+    bool any = false;
+    for (size_t i = 0; i < info.images.size(); ++i) {
+        auto& image = info.images[i];
+        image.is_cube = !image.is_written && !image.is_depth && !image.is_atomic &&
+                        image.mip_fallback_mode == MipStorageFallbackMode::None &&
+                        image.GetSharp(info).GetViewType(image.is_array) == AmdGpu::ImageType::Cube;
+        any |= image.is_cube;
+    }
+    if (!any) {
+        return;
+    }
+    for (IR::Block* const block : program.post_order_blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            const IR::Opcode op = inst.GetOpcode();
+            if (op < IR::Opcode::ImageSampleRaw || op > IR::Opcode::ImageAtomicCmpSwap32 ||
+                op == IR::Opcode::ImageQueryDimensions) {
+                continue;
+            }
+            const bool sample = op == IR::Opcode::ImageSampleImplicitLod ||
+                                op == IR::Opcode::ImageSampleExplicitLod;
+            if (sample && inst.Arg(3).IsEmpty()) {
+                if (info.samplers[inst.Arg(0).U32() >> 16].GetSharp(info).disable_cube_wrap == 0) {
+                    continue;
+                }
+            }
+            info.images[inst.Arg(0).U32() & 0xFFFF].is_cube = false;
+        }
+    }
+}
+
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     Info& info = program.info;
     for (IR::Block* const block : program.post_order_blocks) {
@@ -217,6 +257,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
             Visit(info, inst);
         }
     }
+    FindCubeImages(program);
     if (info.unpredicated_wave_regions) {
         LOG_WARNING(Render_Recompiler,
                     "shader {:#x}: {} wave64 EXEC-divergent if(s)/loop(s) left per subgroup (known "

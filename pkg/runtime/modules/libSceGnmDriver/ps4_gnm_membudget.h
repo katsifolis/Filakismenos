@@ -142,6 +142,7 @@ uint64_t ps4_gpumem_for_each_readable(const void *p, uint64_t len,
 typedef struct ps4_texcache_policy {
     uint64_t budget;   // sampled texture bytes kept; above it the cache evicts down to low_water
     uint64_t low_water;// 90% of budget
+    uint64_t max_count;// sampled textures kept, whatever their size: lookups and index rebuilds scale with it
     uint64_t keep_ns;  // cache over its budget: textures used within keep_ns stay
     uint64_t press_ns; // GPU memory over budget: textures used within press_ns stay, all others go
 } ps4_texcache_policy;
@@ -153,9 +154,9 @@ typedef struct ps4_texcache_policy {
 void ps4_texcache_policy_init(ps4_texcache_policy *p, const ps4_gpumem_policy *gp, const char *tex_mb,
                               const char *keep_ms);
 
-// 1 when an eviction pass is worth running: GPU memory over budget, or the sampled bytes over
-// the cache budget.
-int ps4_texcache_evict_due(const ps4_texcache_policy *p, uint64_t sampled_bytes, int gpu_over);
+// 1 when an eviction pass is worth running: GPU memory over budget, or the sampled bytes or count
+// over the cache budget.
+int ps4_texcache_evict_due(const ps4_texcache_policy *p, uint64_t sampled_bytes, uint64_t sampled_count, int gpu_over);
 
 typedef struct ps4_texcache_item {
     uint64_t last_ns;  // time of the last lookup (the commit time it was stamped with)
@@ -167,8 +168,8 @@ typedef struct ps4_texcache_item {
 // items so that the victims come first and returns their count (their bytes in *freed).
 // A texture is a candidate only when every command buffer that may use it has completed
 // (last_seq <= completed_seq) and it was not used within keep_ns (press_ns when gpu_over).
-// Least recently used candidates go first, until total - freed <= low_water; with gpu_over,
-// every candidate goes.
+// Least recently used candidates go first, until total - freed <= low_water (bytes over the budget) and
+// 90% of max_count remain (count over it); with gpu_over, every candidate goes.
 uint64_t ps4_texcache_select(ps4_texcache_item *items, uint64_t n, uint64_t total, const ps4_texcache_policy *p,
                              int gpu_over, uint64_t now_ns, uint64_t completed_seq, uint64_t *freed);
 

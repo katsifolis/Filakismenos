@@ -185,6 +185,79 @@ IR::U32 ComputeWaveLane(IR::IREmitter& ir) {
 }
 
 
+// A private slot can be overwritten on the next iteration once another exchange's
+// publication barrier has made every subgroup finish reading this one.
+static bool CanRepeatBeforeExchange(const IR::Block* start,
+                                    const std::unordered_set<const IR::Block*>& exchanges) {
+    std::vector<const IR::Block*> pending{start};
+    std::unordered_set<const IR::Block*> seen;
+    while (!pending.empty()) {
+        const auto* block = pending.back();
+        pending.pop_back();
+        for (const auto* next : block->ImmSuccessors()) {
+            if (next == start) {
+                return true;
+            }
+            if (!exchanges.contains(next) && seen.insert(next).second) {
+                pending.push_back(next);
+            }
+        }
+    }
+    return false;
+}
+
+// Predication can rebuild the same EXEC expression for each hoisted read.
+static bool SameExec(IR::Value a, IR::Value b, unsigned depth) {
+    if (a == b) return true;
+    const auto* x = a.TryInst();
+    const auto* y = b.TryInst();
+    return depth && x && y && x->GetOpcode() == IR::Opcode::LogicalAnd &&
+           y->GetOpcode() == IR::Opcode::LogicalAnd &&
+           SameExec(x->Arg(0), y->Arg(0), depth - 1) && SameExec(x->Arg(1), y->Arg(1), depth - 1);
+}
+
+// A tile load guarded by limit > local_id + offset may cover the entire group.
+static bool CoversGroup(const IR::Inst& cmp, const HwComputeRuntimeInfo& cs) {
+    if (!cmp.Arg(0).IsImmediate()) return false;
+    const IR::Inst* id = cmp.Arg(1).TryInst();
+    u32 offset = 0;
+    if (id && id->GetOpcode() == IR::Opcode::IAdd32 && id->Arg(1).IsImmediate()) {
+        offset = id->Arg(1).U32();
+        id = id->Arg(0).TryInst();
+    }
+    return id && id->GetOpcode() == IR::Opcode::GetAttributeU32 &&
+           id->Arg(0).Attribute() == IR::Attribute::LocalInvocationId &&
+           u64{offset} + cs.workgroup_size[id->Arg(1).U32()] <= cmp.Arg(0).U32();
+}
+
+static IR::Value WithoutConditionRef(const IR::Value& value) {
+    const IR::Inst* const ref = value.TryInst();
+    return ref && ref->GetOpcode() == IR::Opcode::ConditionRef ? ref->Arg(0) : value;
+}
+
+// The WaveAny `w` that a predicate equals: `w` itself or `w && (w ? true : other)`, what a
+// predicated loop's continuation is computed from. nullptr when it is neither.
+static IR::Inst* WaveVoteOf(const IR::Value& predicate) {
+    const auto wave_any = [](const IR::Value& value) {
+        IR::Inst* const inst = value.TryInst();
+        return inst && inst->GetOpcode() == IR::Opcode::WaveAny ? inst : nullptr;
+    };
+    const IR::Value value = WithoutConditionRef(predicate);
+    const IR::Inst* const both = value.TryInst();
+    if (!both || both->GetOpcode() != IR::Opcode::LogicalAnd) {
+        return wave_any(value);
+    }
+    for (const size_t i : {0u, 1u}) {
+        IR::Inst* const vote = wave_any(WithoutConditionRef(both->Arg(i)));
+        const IR::Inst* const select = WithoutConditionRef(both->Arg(1 - i)).TryInst();
+        if (vote && select && select->GetOpcode() == IR::Opcode::SelectU1 &&
+            WithoutConditionRef(select->Arg(0)) == IR::Value{vote} && select->Arg(1) == IR::Value{true}) {
+            return vote;
+        }
+    }
+    return nullptr;
+}
+
 // Cross-lane operations whose result depends on the GCN wave layout. All stages: v_readfirstlane
 // drops EXEC where it is implied. Wave64 compute
 // shaders run as two 32-wide subgroups when the host subgroup is smaller: their operations that
@@ -204,6 +277,11 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
     for (IR::Block* block : program.blocks) {
         for (auto it = block->begin(); it != block->end();) {
             IR::Inst& inst = *it++;
+            if (split && inst.GetOpcode() == IR::Opcode::UGreaterThan32 &&
+                CoversGroup(inst, runtime_info.hw.cs)) {
+                inst.ReplaceUsesWithAndRemove(IR::Value{true});
+                continue;
+            }
             if (inst.GetOpcode() != IR::Opcode::WriteLane) {
                 continue;
             }
@@ -217,13 +295,20 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
     if (split) {
         // A value that is the same in every lane needs no exchange: any lane reads it. Code that
         // only fed such reads (e.g. a ballot picking the lane) is dead afterwards.
-        WaveUniformity uniformity{program.info};
+        WaveUniformity uniformity{program.info, &runtime_info.hw.cs.workgroup_size};
         for (IR::Block* block : program.blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 if ((inst.GetOpcode() == IR::Opcode::ReadLane ||
                      inst.GetOpcode() == IR::Opcode::ReadFirstLane) &&
                     uniformity.IsUniform(inst.Arg(0))) {
                     inst.ReplaceUsesWith(inst.Arg(0));
+                }
+                // With one wave in the workgroup its vote is the workgroup's: every invocation has
+                // the result already. Several waves can disagree and need the second vote.
+                if (inst.GetOpcode() == IR::Opcode::WorkgroupAny && num_threads == 64) {
+                    if (IR::Inst* const vote = WaveVoteOf(inst.Arg(0))) {
+                        inst.ReplaceUsesWith(IR::Value{vote});
+                    }
                 }
             }
         }
@@ -237,7 +322,8 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
     // ballots left to each subgroup (non-uniform control flow): their bits are in the
     // subgroup's own layout, lanes 32-63 in the low word
     std::unordered_set<const IR::Inst*> subgroup_ballots;
-    WaveUniformity cond_uniformity{program.info};
+    WaveUniformity cond_uniformity{program.info,
+                                   split ? &runtime_info.hw.cs.workgroup_size : nullptr};
     const auto uniform_blocks =
         split ? FindUniformBlocks(program, cond_uniformity) : std::vector<IR::Block*>{};
     for (IR::Block* block : program.blocks) {
@@ -287,7 +373,15 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
             } else if (op == IR::Opcode::WorkgroupAny || op == IR::Opcode::WaveAny) {
                 // predicate_wave64_pass.cpp only emits them where every invocation runs
                 ASSERT_MSG(is_uniform, "{} in non uniform control flow", op);
-                worklist.push_back(&inst);
+                IR::Value bit = inst.Arg(0);
+                if (bit.TryInst() && bit.Inst()->GetOpcode() == IR::Opcode::ConditionRef) {
+                    bit = bit.Inst()->Arg(0);
+                }
+                if (bit.IsImmediate()) {
+                    inst.ReplaceUsesWithAndRemove(bit);
+                } else {
+                    worklist.push_back(&inst);
+                }
             } else if (op == IR::Opcode::MaskedBitCount32) {
                 IR::Inst* const ballot = FindBallotForMaskedBitCount(inst);
                 if (ballot == nullptr ||
@@ -333,8 +427,7 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
         return;
     }
 
-    // Workgroup memory after the shader's own: one dword per subgroup, and for readfirstlane a
-    // second array with each subgroup's value.
+    // Reserve a mask row after guest LDS and one row per first-lane value.
     const bool needs_values = std::ranges::any_of(worklist, [](const IR::Inst* inst) {
         return inst->GetOpcode() == IR::Opcode::ReadFirstLane;
     });
@@ -347,23 +440,49 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
         std::any_of(program.info.buffers.begin(), program.info.buffers.end(),
                     [](const BufferResource& b) { return b.buffer_type == BufferType::SharedMemory; });
     const u32 shared_size = lds_in_storage ? 0u : runtime_info.hw.cs.shared_memory_size;
-    const u32 scratch_base = Common::AlignUp(shared_size, sizeof(u64));
-    const u32 values_base = scratch_base + num_subgroups * u32(sizeof(u32));
-    const u32 scratch_size = (needs_values ? 2 : 1) * num_subgroups * u32(sizeof(u32));
-    program.info.shared_memory_scratch_size = scratch_base + scratch_size - shared_size;
+    const u32 scratch_start = Common::AlignUp(shared_size, sizeof(u64));
+    const u32 row_size = num_subgroups * u32(sizeof(u32));
+    const u32 max_slot_size = (needs_values ? 2 : 1) * row_size;
+    // Bound the extra threadgroup footprint and never spill guest LDS for private slots.
+    const u32 limit = std::min(profile.max_shared_memory_size, scratch_start + 256u);
+    u32 next_slot = scratch_start;
+    std::unordered_set<const IR::Block*> exchanges;
+    for (const auto* inst : worklist) {
+        if (inst->GetOpcode() != IR::Opcode::MaskedBitCount32) {
+            exchanges.insert(inst->GetParent());
+        }
+    }
 
-    std::unordered_set<const IR::Inst*> merged_wave_any;
     for (IR::Inst* inst : worklist) {
-        if (merged_wave_any.contains(inst)) {
-            continue; // lowered with its WorkgroupAny
+        if (inst->GetOpcode() == IR::Opcode::Void) { // already lowered with its partner
+            continue;
         }
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
         IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
+        const u32 scratch_base = next_slot;
+        const u32 values_base = scratch_base + row_size;
+        const bool last_slot = next_slot + 2 * max_slot_size > limit;
+        const bool reuse = last_slot || CanRepeatBeforeExchange(inst->GetParent(), exchanges);
+        if (inst->GetOpcode() != IR::Opcode::MaskedBitCount32) {
+            // The final slot must fit a single first-lane read even when other exchanges reuse it.
+            const u32 size = last_slot || inst->GetOpcode() == IR::Opcode::ReadFirstLane
+                                 ? max_slot_size : row_size;
+            program.info.shared_memory_scratch_size = scratch_base + size - shared_size;
+            if (!last_slot) {
+                next_slot += size;
+            }
+        }
+        const auto finish_reads = [&] {
+            if (reuse) {
+                ir.LdsBarrier();
+            }
+        };
         const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
         const IR::U32 subgroup_id = ir.ShiftRightLogical(invocation_index, ir.Imm32(5));
         // byte offset of this subgroup's dword in an array, and of its wave's lower subgroup's
         const IR::U32 slot = ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u));
-        const IR::U32 pair = ir.BitwiseAnd(slot, ir.Imm32(~7u));
+        // A single wave always reads the first pair, even from its upper subgroup.
+        const IR::U32 pair = num_threads <= 64 ? ir.Imm32(0u) : IR::U32{ir.BitwiseAnd(slot, ir.Imm32(~7u))};
         const IR::U32 offset = ir.IAdd(ir.Imm32(scratch_base), slot);
         const auto load_lo = [&](u32 base) {
             return IR::U32{ir.LoadShared(32, false, ir.IAdd(ir.Imm32(base), pair))};
@@ -393,13 +512,12 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
                      it != inst->GetParent()->end(); ++it) {
                     if (it->GetOpcode() == IR::Opcode::WaveAny && it->Arg(0) == bit) {
                         wave_any = &*it;
-                        merged_wave_any.insert(wave_any);
                         break;
                     }
                 }
             }
             IR::U1 wave_result{};
-            if (wave_any) {
+            if (wave_any && (wave_any == inst || num_threads > 64)) {
                 wave_result = ir.INotEqual(ir.BitwiseOr(load_lo(scratch_base), load_hi(scratch_base)),
                                            ir.Imm32(0u));
             }
@@ -411,9 +529,9 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
                 }
                 all_result = ir.INotEqual(all, ir.Imm32(0u));
             }
-            ir.LdsBarrier();
+            finish_reads();
             if (wave_any && wave_any != inst) {
-                wave_any->ReplaceUsesWithAndRemove(wave_result);
+                wave_any->ReplaceUsesWithAndRemove(num_threads <= 64 ? all_result : wave_result);
             }
             inst->ReplaceUsesWithAndRemove(inst->GetOpcode() == IR::Opcode::WorkgroupAny
                                                ? all_result
@@ -430,7 +548,7 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
             const IR::U32 lo = load_lo(scratch_base);
             const IR::U32 hi = load_hi(scratch_base);
             const IR::U64 mask = ir.PackUint2x32(ir.CompositeConstruct(lo, hi));
-            ir.LdsBarrier();
+            finish_reads();
             inst->ReplaceUsesWithAndRemove(mask);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {
             // v_readlane: the lane is the low 6 bits of a scalar operand (the same in every lane)
@@ -445,7 +563,7 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
             const IR::U32 value = IR::U32{ir.LoadShared(
                 32, false,
                 ir.IAdd(ir.IAdd(ir.Imm32(scratch_base), pair), ir.ShiftLeftLogical(half, ir.Imm32(2u))))};
-            ir.LdsBarrier();
+            finish_reads();
             inst->ReplaceUsesWithAndRemove(value);
         } else if (inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             // v_readfirstlane: the first lane in EXEC across both halves, lane 0 when EXEC is 0.
@@ -459,22 +577,53 @@ void LowerWaveOpsPass(IR::Program& program, const RuntimeInfo& runtime_info,
             const IR::U32 value{inst->Arg(0)};
             const IR::U1 exec{inst->Arg(1)};
             const bool exec_is_executing = exec.IsImmediate() && exec.U1();
-            ir.WriteShared(32, ir.ReadFirstLane(value, exec), ir.IAdd(ir.Imm32(values_base), slot));
-            if (!exec_is_executing) {
+            IR::Inst* second = nullptr;
+            if (!last_slot && next_slot + row_size + max_slot_size <= limit) {
+                // Only predicate construction can intervene, so the second U32 is available here.
+                auto it = std::next(IR::Block::InstructionList::s_iterator_to(*inst));
+                const auto end = inst->GetParent()->end();
+                while (it != end && it->GetOpcode() == IR::Opcode::LogicalAnd) ++it;
+                if (it != end && it->GetOpcode() == IR::Opcode::ReadFirstLane &&
+                    it->Arg(0).TryInst() != inst && SameExec(exec, it->Arg(1), 2)) {
+                    second = &*it;
+                    next_slot += row_size;
+                    program.info.shared_memory_scratch_size += row_size;
+                }
+            }
+            const IR::U32 value_offset = ir.IAdd(ir.Imm32(values_base), slot);
+            IR::U32 lane;
+            if (exec_is_executing) {
+                ir.WriteShared(32, ir.ReadFirstLane(value, exec), value_offset);
+            } else {
+                // Use the same ballot for the subgroup's first active lane and its published mask.
                 const IR::U32 exec_half =
                     IR::U32{ir.CompositeExtract(ir.UnpackUint2x32(ir.Ballot(exec)), 0)};
+                lane = IR::U32{ir.Select(ir.IEqual(exec_half, ir.Imm32(0u)), ir.Imm32(0u),
+                                         ir.FindILsb(exec_half))};
+                ir.WriteShared(32, ir.ReadLane(value, lane), value_offset);
                 ir.WriteShared(32, exec_half, offset);
             }
+            if (second) {
+                const IR::U32 other{second->Arg(0)};
+                const auto picked = exec_is_executing ? ir.ReadFirstLane(other, exec)
+                                                      : ir.ReadLane(other, lane);
+                ir.WriteShared(32, picked, ir.IAdd(value_offset, ir.Imm32(row_size)));
+            }
             ir.LdsBarrier();
-            IR::U32 result = load_lo(values_base);
+            IR::U32 source = ir.IAdd(ir.Imm32(values_base), pair);
             if (!exec_is_executing) {
                 // no EXEC lane in the lower half: the upper half's first, if it has one
                 const IR::U1 take_hi =
                     ir.LogicalAnd(ir.IEqual(load_lo(scratch_base), ir.Imm32(0u)),
                                   ir.INotEqual(load_hi(scratch_base), ir.Imm32(0u)));
-                result = IR::U32{ir.Select(take_hi, load_hi(values_base), result)};
+                source = ir.IAdd(source, IR::U32{ir.Select(take_hi, ir.Imm32(4u), ir.Imm32(0u))});
             }
-            ir.LdsBarrier();
+            const IR::U32 result{ir.LoadShared(32, false, source)};
+            if (second) {
+                const auto other_source = ir.IAdd(source, ir.Imm32(row_size));
+                second->ReplaceUsesWithAndRemove(ir.LoadShared(32, false, other_source));
+            }
+            finish_reads();
             inst->ReplaceUsesWithAndRemove(result);
         } else if (inst->GetOpcode() == IR::Opcode::MaskedBitCount32) {
             const IR::U32 subgroup_invocation_id = ir.BitwiseAnd(invocation_index, ir.Imm32(63));

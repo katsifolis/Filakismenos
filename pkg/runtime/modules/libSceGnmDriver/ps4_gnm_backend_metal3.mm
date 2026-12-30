@@ -315,8 +315,10 @@ static MTLRenderStages RenderStagesOf(uint32_t s) {
 // memoryBarrierWithScope on the compute encoder; ps4gnm_rect::Encode: the render-stage form
 void Metal3Backend::Barrier(uint32_t after, uint32_t before, uint8_t scope) {
     TargetState& x = Cur();
-    if (x.cenc) [x.cenc memoryBarrierWithScope:(MTLBarrierScope)scope];
-    else if (x.renc)
+    if (x.cenc) {
+        ++encoder_barriers_;
+        [x.cenc memoryBarrierWithScope:(MTLBarrierScope)scope];
+    } else if (x.renc)
         [x.renc memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:RenderStagesOf(after)
                           beforeStages:RenderStagesOf(before)];
 }

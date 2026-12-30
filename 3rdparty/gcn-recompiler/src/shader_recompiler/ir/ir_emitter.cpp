@@ -686,6 +686,10 @@ U32 IREmitter::WarpId() {
     return Inst<U32>(Opcode::WarpId);
 }
 
+U1 IREmitter::QuadAny(const U1& value) {
+    return Inst<U1>(Opcode::QuadAny, value);
+}
+
 U32 IREmitter::QuadBroadcast(const U32& value, const U32& index) {
     return Inst<U32>(Opcode::QuadBroadcast, value, index);
 }
@@ -989,6 +993,10 @@ U32 IREmitter::Pack2x16(const AmdGpu::NumberFormat number_format, const Value& v
     default:
         UNREACHABLE_MSG("Unsupported 2x16 number format: {}", number_format);
     }
+}
+
+U32 IREmitter::PackHalf2x16Rtz(const Value& vector) {
+    return Inst<U32>(Opcode::PackHalf2x16, Flags{true}, vector);
 }
 
 Value IREmitter::Unpack2x16(const AmdGpu::NumberFormat number_format, const U32& value) {

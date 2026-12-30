@@ -123,6 +123,12 @@ struct BufferResource {
     bool is_written{};
     bool is_read{}; // loaded or atomically updated (read-modify-write) by the shader
     bool is_formatted{};
+    // PS4Recomp (buffer_range_pass.cpp): what the shader would like to know about the size of the
+    // V#, see ProvenBufferRange. (Permutations whose V#s differ in stride or format may disagree:
+    // SameResourceLayout compares them.)
+    u8 record_shift{}; // log2 of the bytes of the largest record its loads read together; 0: none
+    bool const_only{}; // every access is a load at a constant address, no buffer is written
+    u32 const_bytes{}; // end of its loads at constant addresses; 0: none
     SharpFetchPostOp post_op{};
     u32 post_op_dw1_mask{};
     u32 post_op_dw2_shift{};
@@ -150,7 +156,69 @@ struct BufferResource {
         return buffer;
     }
 };
+
+// PS4Recomp: what the size of a buffer's V# proves about the range checks of its loads. Part of
+// the specialization (BufferSpecialization), so a translation may rely on it.
+struct BufferRange {
+    // The size is a multiple of 1 << record_shift bytes: a load inside an aligned block of that
+    // many bytes is in range if and only if the block's first byte is. 0: nothing proven.
+    u8 record_shift{};
+    // Every load at a constant address (BufferResource::const_bytes) is in range.
+    bool const_in_range{};
+
+    bool operator==(const BufferRange&) const = default;
+};
+constexpr u32 MaxBufferRecordShift = 6; // 64 bytes (S_BUFFER_LOAD_DWORDX16)
+// Loads at constant addresses past this are always checked: what the host binds for a V# it
+// cannot bind (gcn_push_data::buf_sizes 0) has to be this many zero bytes.
+constexpr u32 MaxBufferConstBytes = 64 * 1024;
+
+constexpr BufferRange ProvenBufferRange(const BufferResource& desc, const AmdGpu::Buffer& sharp) {
+    BufferRange range{};
+    if (desc.buffer_type != BufferType::Guest || (sharp.base_address & 3) != 0) {
+        return range;
+    }
+    const u32 size = sharp.GetSize();
+    range.const_in_range = desc.const_bytes != 0 && size >= desc.const_bytes;
+    // At most three values per buffer, not one per alignment of the size (each is a translation)
+    const u32 align = size ? u32(std::countr_zero(size)) : 0;
+    range.record_shift = align >= desc.record_shift ? desc.record_shift
+                         : desc.record_shift > 4 && align >= 4 ? 4
+                                                               : 0;
+    return range;
+}
 using BufferResourceList = boost::container::static_vector<BufferResource, NUM_BUFFERS>;
+// PS4Recomp: whether no guest buffer the shader writes shares a dword with one it only reads, for
+// the V#s in `descriptors`. A shader accesses nothing outside a V#'s range (the accesses are
+// bounds checked) but the dwords at its ends.
+bool WrittenBuffersApart(const BufferResourceList& buffers, const auto& descriptors) {
+    struct Range {
+        u64 begin, end;
+    };
+    const auto range = [&](const BufferResource& buffer) {
+        const AmdGpu::Buffer sharp = buffer.GetSharp(descriptors);
+        const u64 stride = sharp.stride ? u64{sharp.stride} : 1;
+        const u64 end = sharp.base_address + stride * sharp.num_records;
+        return Range{sharp.base_address & ~u64{3}, (end + 3) & ~u64{3}};
+    };
+    for (const BufferResource& w : buffers) {
+        if (!w.is_written || w.buffer_type != BufferType::Guest) {
+            continue;
+        }
+        const Range a = range(w);
+        for (const BufferResource& r : buffers) {
+            if (r.is_written || r.buffer_type != BufferType::Guest) {
+                continue;
+            }
+            const Range b = range(r);
+            if (a.begin < b.end && b.begin < a.end) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 
 enum class MipStorageFallbackMode : u16 {
     None,
@@ -224,6 +292,8 @@ struct ImageResource {
     bool is_array{};
     bool is_written{};
     bool is_r128{};
+    // PS4Recomp: declared as a cube array, not as a 2D array of faces (FindCubeImages)
+    bool is_cube{};
     u8 constant_mip_index{};
     MipStorageFallbackMode mip_fallback_mode{};
     SharpFetchPostOp post_op{};

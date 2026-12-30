@@ -183,6 +183,7 @@ public:
     [[nodiscard]] U32 LaneId();
     [[nodiscard]] U32 WarpId();
     [[nodiscard]] U32 QuadBroadcast(const U32& value, const U32& index);
+    [[nodiscard]] U1 QuadAny(const U1& value);
     [[nodiscard]] U32 Shuffle(const U32& value, const U32& index);
     [[nodiscard]] U32 ShuffleXor(const U32& value, const U32& mask);
     [[nodiscard]] U32 ReadFirstLane(const U32& value, const U1& exec);
@@ -220,6 +221,8 @@ public:
     [[nodiscard]] Value UnpackDouble2x32(const F64& value);
 
     [[nodiscard]] U32 Pack2x16(AmdGpu::NumberFormat number_format, const Value& vector);
+    /// Two halves rounded toward zero (Pack2x16 leaves the rounding to the host).
+    [[nodiscard]] U32 PackHalf2x16Rtz(const Value& vector);
     [[nodiscard]] Value Unpack2x16(AmdGpu::NumberFormat number_format, const U32& value);
 
     [[nodiscard]] U32 Pack4x8(AmdGpu::NumberFormat number_format, const Value& vector);

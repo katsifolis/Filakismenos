@@ -21,6 +21,7 @@ func TestNpWebApi2(t *testing.T) {
 			"../runtime/modules/libSceHttp/ps4_http2.c",
 			"../runtime/modules/libSceNetCtl/ps4_netctl.c",
 			"../runtime/modules/libkernel/ps4_kernel_time.c",
+			"../runtime/kernel/threading/ps4_core_placement.c",
 		}, npHandlerSources...)...,
 	)
 	runHostCases(t, bin, []string{"objects", "push", shadNetOnlineCase})

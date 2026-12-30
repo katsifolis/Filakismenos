@@ -3105,6 +3105,7 @@ int main() {
     TestVagVoices();
     TestNoClicks();
     TestDelay();
+    TestModule1C();
     TestReverbRack();
     TestUserFx();
     TestRenderCost();

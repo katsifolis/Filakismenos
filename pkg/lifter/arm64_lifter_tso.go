@@ -28,7 +28,11 @@ import (
 //	ldrsh x0, [x28, x16]   ->  add x7, x28, x16; ldaprh w0, [x7]; sxth x0, w0
 //	str  w17, [x28, x16]   ->  add x7, x28, x16; stlr w17, [x7]
 //
-// 2-, 4- and 8-byte accesses first check for a 16-byte boundary crossing (orderedAccess).
+// Most accesses take a shorter form of the same: foldOrdered (arm64_lifter_addr.go).
+//
+// 2-, 4- and 8-byte accesses first check for a 16-byte boundary crossing (orderedAccess), unless
+// the address is a constant of the lowering (RIP-relative operands): the crossing is then known
+// here and only the form that applies is emitted.
 //
 // Why LDAPR (RCpc) and not LDAR (RCsc): the two differ in one case only. An LDAR may not be
 // satisfied before an earlier STLR to another address has become visible; an LDAPR may. x86-TSO
@@ -44,6 +48,23 @@ import (
 func (l *Arm64Lifter) SetTSO(on bool) {
 	l.noTSO = !on
 }
+
+// SetOutOfLine makes ordered accesses branch to their boundary-crossing form instead of over it.
+// The caller then has to emit TakeSlowPaths within the reach of a TBNZ (32 KiB).
+func (l *Arm64Lifter) SetOutOfLine(on bool) {
+	l.outOfLine = on
+}
+
+// TakeSlowPaths returns the out-of-line code of the instructions lifted since the last call. It
+// must not be reached by falling through. The slice is valid until the next lift.
+func (l *Arm64Lifter) TakeSlowPaths() []string {
+	s := l.slowPaths
+	l.slowPaths = l.slowPaths[:0]
+	return s
+}
+
+// HasSlowPaths reports whether TakeSlowPaths would return code.
+func (l *Arm64Lifter) HasSlowPaths() bool { return len(l.slowPaths) > 0 }
 
 // TSO reports whether x86 memory ordering is on.
 func (l *Arm64Lifter) TSO() bool {
@@ -254,7 +275,7 @@ func isStringOp(op x86asm.Op) bool {
 
 // applyTSO rewrites the scalar guest memory accesses of lines[start:] (the lowering of inst)
 // into acquire loads and release stores.
-func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, lines []string, start int) []string {
+func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, nextPC uint64, lines []string, start int) []string {
 	if !tsoApplies(inst.Inst) {
 		return lines
 	}
@@ -289,17 +310,98 @@ func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, lines []string, start in
 			break
 		}
 	}
+	if folded, ok := l.foldOrdered(inst, nextPC, body, scratch); ok {
+		return append(lines[:start], folded...)
+	}
 	out := make([]string, start, len(lines)+4)
 	copy(out, lines[:start])
+	var x16 constReg
 	for _, ln := range body {
 		a, ok := parseScalarAccess(ln)
 		if !ok || a.addr == "x26" {
 			out = append(out, ln)
+			x16.step(ln)
 			continue
 		}
-		out = append(out, l.orderedAccess(a.indent, a.op, a.data, a.addr, scratch, ln)...)
+		split := splitUnknown
+		if a.addr == "x16" && x16.known {
+			split = splitNever
+			if (x16.value^(x16.value+uint64(accessSize(a.op, a.data))-1))&16 != 0 {
+				split = splitAlways
+			}
+		}
+		out = append(out, l.orderedAccess(a.indent, a.op, a.data, a.addr, scratch, ln, split)...)
+		x16.step(ln)
 	}
 	return out
+}
+
+// constReg follows the value of x16, the address register of the lowerings, through the
+// MOVZ/MOVK sequences of loadImm64.
+type constReg struct {
+	value uint64
+	known bool
+}
+
+// step accounts for one line of the lowering. A line that names x16 other than as the address of
+// an access may change it, and a label may be reached with another value; both forget the value.
+func (c *constReg) step(line string) {
+	code := strings.TrimSpace(line)
+	if i := strings.Index(code, "//"); i >= 0 {
+		code = strings.TrimSpace(code[:i])
+	}
+	if strings.HasSuffix(code, ":") {
+		c.known = false
+		return
+	}
+	if !strings.Contains(code, "x16") && !strings.Contains(code, "w16") {
+		return
+	}
+	if a, ok := parseScalarAccess(line); ok && a.addr == "x16" && a.data != "x16" && a.data != "w16" {
+		return
+	}
+	keep := strings.HasPrefix(code, "movk x16, #")
+	if !keep && !strings.HasPrefix(code, "movz x16, #") {
+		c.known = false
+		return
+	}
+	imm, shift, ok := strings.Cut(code[len("movz x16, #"):], ", lsl #")
+	v, errV := strconv.ParseUint(imm, 0, 16)
+	n, errN := strconv.ParseUint(shift, 10, 6)
+	if !ok || errV != nil || errN != nil {
+		c.known = false
+		return
+	}
+	if keep {
+		c.value = c.value&^(0xffff<<n) | v<<n
+		return
+	}
+	c.value, c.known = v<<n, true
+}
+
+// splitKind says what is known at build time about an access crossing a 16-byte boundary.
+type splitKind int
+
+const (
+	splitUnknown splitKind = iota
+	splitNever
+	splitAlways
+)
+
+// accessSize is the size in bytes of a scalar access.
+func accessSize(op, data string) int {
+	switch op {
+	case "ldrb", "ldrsb", "strb":
+		return 1
+	case "ldrh", "ldrsh", "strh":
+		return 2
+	case "ldrsw":
+		return 4
+	}
+	if data[0] == 'x' {
+		return 8
+	}
+	return 4
 }
 
 // orderedAccess returns the acquire/release form of the plain access line (op data, [x28, addr]).
@@ -308,9 +410,12 @@ func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, lines []string, start in
 // access (the guest address with its last byte differs in bit 4; the memory base is page
 // aligned) takes the plain access with a fence instead, as recomp_ld*/recomp_st* did in the C
 // backend: DMB ISHLD after a load (acquire), DMB ISH before a store (release). The check needs
-// no flags. Byte accesses cannot cross. Without a free scratch register every access takes the
-// fenced form.
-func (l *Arm64Lifter) orderedAccess(ind, op, data, addr, a, plain string) []string {
+// no flags and is left out when split says the answer is known. Byte accesses cannot cross.
+// Without a free scratch register every access takes the fenced form.
+//
+// Crossings are rare. With SetOutOfLine the fenced form is kept apart, so that the usual access
+// takes no branch.
+func (l *Arm64Lifter) orderedAccess(ind, op, data, addr, a, plain string, split splitKind) []string {
 	isLoad := strings.HasPrefix(op, "ldr")
 	fence := func() []string {
 		if isLoad {
@@ -318,7 +423,7 @@ func (l *Arm64Lifter) orderedAccess(ind, op, data, addr, a, plain string) []stri
 		}
 		return []string{ind + "dmb ish", plain}
 	}
-	if a == "" {
+	if a == "" || split == splitAlways {
 		return fence()
 	}
 	var ordered []string
@@ -338,29 +443,28 @@ func (l *Arm64Lifter) orderedAccess(ind, op, data, addr, a, plain string) []stri
 	default: // strb, strh
 		ordered = []string{ind + "stlr" + op[3:] + " " + data + ", [" + a + "]"}
 	}
-	size := 0
-	switch op {
-	case "ldrb", "ldrsb", "strb":
-		size = 1
-	case "ldrh", "ldrsh", "strh":
-		size = 2
-	case "ldrsw":
-		size = 4
-	}
-	if size == 0 {
-		size = 4
-		if data[0] == 'x' {
-			size = 8
-		}
-	}
+	size := accessSize(op, data)
 	host := ind + "add " + a + ", x28, " + addr
-	if size == 1 {
+	if size == 1 || split == splitNever {
 		return append([]string{host}, ordered...)
 	}
 	l.labelCounter++
-	fast := "L_tso_ok_" + uitoa(l.labelCounter)
 	done := "L_tso_done_" + uitoa(l.labelCounter)
 	out := make([]string, 0, len(ordered)+7)
+	if l.outOfLine {
+		slow := "L_tso_split_" + uitoa(l.labelCounter)
+		out = append(out,
+			ind+"add "+a+", "+addr+", #"+strconv.Itoa(size-1),
+			ind+"eor "+a+", "+a+", "+addr,
+			ind+"tbnz "+a+", #4, "+slow, // crosses a 16-byte boundary
+			host)
+		l.slowPaths = append(l.slowPaths, slow+":")
+		l.slowPaths = append(l.slowPaths, fence()...)
+		l.slowPaths = append(l.slowPaths, ind+"b "+done)
+		out = append(out, ordered...)
+		return append(out, done+":")
+	}
+	fast := "L_tso_ok_" + uitoa(l.labelCounter)
 	out = append(out,
 		ind+"add "+a+", "+addr+", #"+strconv.Itoa(size-1),
 		ind+"eor "+a+", "+a+", "+addr,

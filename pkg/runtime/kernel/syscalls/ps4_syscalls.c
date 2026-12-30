@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -1952,5 +1953,15 @@ void shim_strcmp(GuestContext *ctx) {
   const char *a = (const char *)(ctx->mem_base + ctx->rdi);
   const char *b = (const char *)(ctx->mem_base + ctx->rsi);
   ctx->rax = (uint64_t)(uint32_t)(int32_t)strcmp(a, b);
+  SHIM_RETURN();
+}
+
+// void sincosf(float x, float *sin, float *cos). libSceLibcInternal exports it, a game's libc.prx
+// need not. The host's math library may differ from the console's in the last bit.
+void shim_sincosf(GuestContext *ctx) {
+  const float x = ctx->xmm[0].f32[0];
+  const float s = sinf(x), c = cosf(x);
+  memcpy(ctx->mem_base + ctx->rdi, &s, sizeof(s));
+  memcpy(ctx->mem_base + ctx->rsi, &c, sizeof(c));
   SHIM_RETURN();
 }

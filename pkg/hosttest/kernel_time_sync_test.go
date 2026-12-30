@@ -10,6 +10,7 @@ import "testing"
 func TestKernelTime(t *testing.T) {
 	bin := buildHostCFlags(t, "kernel_time", []string{kernelInclude},
 		"../runtime/modules/libkernel/ps4_kernel_time.c",
+		"../runtime/kernel/threading/ps4_core_placement.c",
 	)
 	runHostCases(t, bin, []string{"clocks", "sleep", "interrupt", "timezone", "counters"})
 }
@@ -45,6 +46,7 @@ func TestUsbStorage(t *testing.T) {
 func TestKernelThreads(t *testing.T) {
 	bin := buildHostCFlags(t, "kernel_threads", []string{kernelInclude, "-I../runtime/modules/libSceFiber"},
 		"../runtime/kernel/threading/ps4_threading.c",
+		"../runtime/kernel/threading/ps4_core_placement.c",
 		"../runtime/kernel/threading/ps4_pthread_attr.c",
 		"../runtime/kernel/threading/ps4_signals.c",
 		"../runtime/kernel/threading/ps4_stall_profile.c",
@@ -56,5 +58,5 @@ func TestKernelThreads(t *testing.T) {
 		"../runtime/modules/libkernel/ps4_kernel_time.c",
 	)
 	runHostCases(t, bin, []string{"attr", "create", "join", "keys", "cancel", "mutex", "unaligned-sync", "cond", "rwlock",
-		"barrier", "once", "suspend", "signals"})
+		"barrier", "once", "yield", "suspend", "signals"})
 }

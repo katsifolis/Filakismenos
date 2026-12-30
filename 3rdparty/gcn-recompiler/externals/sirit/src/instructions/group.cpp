@@ -95,6 +95,11 @@ Id Module::OpGroupNonUniformBallotBitCount(Id result_type, Id scope, spv::GroupO
     return *code << OpId{spv::Op::OpGroupNonUniformBallotBitCount, result_type} << scope << group_op << value << EndOp{};
 }
 
+Id Module::OpGroupNonUniformQuadAnyKHR(Id result_type, Id predicate) {
+    code->Reserve(4);
+    return *code << OpId{spv::Op::OpGroupNonUniformQuadAnyKHR, result_type} << predicate << EndOp{};
+}
+
 Id Module::OpGroupNonUniformQuadBroadcast(Id result_type, Id scope, Id value, Id index) {
     code->Reserve(6);
     return *code << OpId{spv::Op::OpGroupNonUniformQuadBroadcast, result_type} << scope << value << index << EndOp{};

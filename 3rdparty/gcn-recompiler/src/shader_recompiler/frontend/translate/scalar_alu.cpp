@@ -575,6 +575,14 @@ void Translator::S_WQM_B64(const GcnInst& inst) {
     if (inst.dst[0].field == OperandField::ExecLo && inst.src[0].field == OperandField::ExecLo) {
         return;
     }
+    if (inst.dst[0].field == OperandField::ExecLo && info.hw_stage == HwStage::Fragment) {
+        // The lanes the code after it must run in: each lane with a set bit runs here, so asking
+        // the running lanes of the quad gives the bit of the whole quad mask, without ballots.
+        const IR::U1 runs{ir.QuadAny(ir.InverseBallot(GetSrc64(inst.src[0])))};
+        ir.SetScc(runs);
+        ir.SetExec(runs);
+        return;
+    }
     const IR::U64 result = WholeQuadMask(GetSrc64(inst.src[0]));
     ir.SetScc(ir.InverseBallot(result));
     SetDst64(inst.dst[0], result);

@@ -34,6 +34,11 @@ Id Module::OpAccessChain(Id result_type, Id base, std::span<const Id> indexes) {
     return *code << OpId{spv::Op::OpAccessChain, result_type} << base << indexes << EndOp{};
 }
 
+Id Module::OpPtrAccessChain(Id result_type, Id base, Id element) {
+    code->Reserve(5);
+    return *code << OpId{spv::Op::OpPtrAccessChain, result_type} << base << element << EndOp{};
+}
+
 Id Module::OpVectorExtractDynamic(Id result_type, Id vector, Id index) {
     code->Reserve(5);
     return *code << OpId{spv::Op::OpVectorExtractDynamic, result_type} << vector << index

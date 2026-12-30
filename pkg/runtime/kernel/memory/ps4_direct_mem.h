@@ -3,6 +3,7 @@
 
 #include "recomp_runtime.h"
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -81,6 +82,7 @@ uint64_t ps4_direct_mem_size_rule(uint32_t sdk, int neo, int has_flex, uint64_t 
 void ps4_direct_mem_configure(GuestContext *ctx, uint64_t proc_param_addr);
 int ps4_direct_mem_init(void);
 void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size);
+bool ps4_direct_mem_has_alias(uint64_t addr, size_t size);
 void ps4_direct_mem_destroy(void);
 
 // Direct Memory

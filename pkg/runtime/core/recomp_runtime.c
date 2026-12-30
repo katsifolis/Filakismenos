@@ -4,6 +4,7 @@
 #include "ps4_vfs.h"
 #include "ps4_log.h"
 #include "ps4_quit.h"
+#include "ps4_core_placement.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -1074,12 +1075,6 @@ void shim_guest_nonlocal_jump(GuestContext *ctx) {
   GuestJmpRecord target = *rec;
   s_jmp_record_count = found_idx;
 
-  fprintf(stderr,
-          "[recomp-jmp] guest longjmp(env=0x%llx, val=%d) -> unwinding to host_sp=0x%lx host_x30=0x%lx guest_rip=0x%llx\n",
-          (unsigned long long)env, val, (unsigned long)target.host_sp, (unsigned long)target.host_x30,
-          (unsigned long long)target.guest_rip);
-  fflush(stderr);
-
   recomp_guest_do_longjmp(ctx, &target, val);
 }
 
@@ -2125,7 +2120,7 @@ __attribute__((target("general-regs-only"))) bool recomp_spin_pause_impl(GuestCo
 void recomp_spin_pause_sleep(void) {
   if (g_spin_sleep_ns <= 0) return;
   struct timespec ts = {0, g_spin_sleep_ns};
-  nanosleep(&ts, NULL);
+  ps4_guest_nanosleep(&ts, NULL);
 }
 
 static void host_save_for_quit(void) {

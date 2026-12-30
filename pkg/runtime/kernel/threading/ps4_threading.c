@@ -24,6 +24,7 @@
 
 #include "recomp_runtime.h"
 #include "ps4_threading.h"
+#include "ps4_core_placement.h"
 #include <inttypes.h>
 #include <errno.h>
 #include <sched.h>
@@ -653,7 +654,7 @@ static void *recomp_host_thread_runner(void *arg) {
   if (t->name[0] != '\0') {
 #if defined(__APPLE__)
     pthread_setname_np(t->name);
-    guest_worker_apply_qos(t->name);
+    if (!ps4_core_placement_enter(t->name)) guest_worker_apply_qos(t->name);
 #elif defined(__linux__)
     pthread_setname_np(t->host_thread, t->name);
 #endif
@@ -990,9 +991,15 @@ void shim_pthread_equal(GuestContext *ctx) {
 
 void shim_scePthreadEqual(GuestContext *ctx) { shim_pthread_equal(ctx); }
 
-// pthread_yield and scePthreadYield (shadPS4 posix_pthread_yield, a void function).
+// pthread_yield and scePthreadYield (shadPS4 posix_pthread_yield, a void function). A thread that
+// yields over and over waits for another one, as one that spins on PAUSE does, and shares its
+// throttle (docs/spin-wait-throttle.md).
 void shim_pthread_yield(GuestContext *ctx) {
-  sched_yield();
+  if (recomp_spin_pause_impl(ctx)) {
+    recomp_spin_pause_sleep();
+  } else {
+    sched_yield();
+  }
   ctx->rax = 0;
   SHIM_RETURN();
 }

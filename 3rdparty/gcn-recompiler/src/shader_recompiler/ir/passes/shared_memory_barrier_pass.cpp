@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <unordered_set>
+#include <vector>
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
@@ -40,13 +42,40 @@ static IR::Block::iterator BarrierPointBefore(IR::Block* block, IR::Block::itera
     return it;
 }
 
+// PS4Recomp: whether the order of a store after those in `before` (addresses per lane, see
+// Program::disjoint_stores) shows: another lane stored to an address a lane writes now. A lane's
+// own stores stay in program order without a barrier.
+static bool StoresOverlap(const std::vector<const std::array<u32, 64>*>& before, const std::array<u32, 64>& now) {
+    for (const auto* stores : before) {
+        for (u32 lane = 0; lane < now.size(); ++lane) {
+            for (u32 other = 0; other < now.size(); ++other) {
+                if (other != lane && now[lane] != IR::Program::NoStore && (*stores)[other] == now[lane]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Inserts barriers when a shared memory write and read occur in the same basic block.
 // PS4Recomp: `lock_step` (a block of predicated code) also orders a write after a write, so every
-// write of the wave is one step as in GCN's lock-step wave.
-static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false, bool lock_step = false) {
-    const auto emit_barrier = [subgroup](IR::IREmitter& ir) {
+// write of the wave is one step as in GCN's lock-step wave. Not when the addresses of all the
+// writes since the last barrier are known and no two lanes write the same one.
+static void EmitBarrierInBlock(const IR::Program& program, IR::Block* block, bool subgroup = false,
+                               bool lock_step = false) {
+    // Only narrow compiler-inserted barriers in predicated blocks with pure LDS stores.
+    const bool lds_only = lock_step && std::ranges::none_of(block->Instructions(), [](const IR::Inst& inst) {
+        const auto op = inst.GetOpcode();
+        return inst.MayHaveSideEffects() && op != IR::Opcode::PredicatedBegin &&
+               op != IR::Opcode::PredicatedEnd && op != IR::Opcode::LdsBarrier &&
+               !(op == IR::Opcode::WriteSharedU32 && !inst.Flags<bool>());
+    });
+    const auto emit_barrier = [subgroup, lds_only](IR::IREmitter& ir) {
         if (subgroup) {
             ir.SubgroupBarrier();
+        } else if (lds_only) {
+            ir.LdsBarrier();
         } else {
             ir.Barrier();
         }
@@ -57,6 +86,7 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false, bool loc
         BarrierOnRead,
     };
     BarrierAction action{};
+    std::vector<const std::array<u32, 64>*> stores; // the writes since the last barrier, if all known
     for (IR::Inst& inst : block->Instructions()) {
         const auto at = IR::Block::InstructionList::s_iterator_to(inst);
         if (lock_step && (inst.GetOpcode() == IR::Opcode::Barrier ||
@@ -74,10 +104,19 @@ static void EmitBarrierInBlock(IR::Block* block, bool subgroup = false, bool loc
             continue;
         }
         if (IsWriteShared(inst)) {
-            if (action == BarrierAction::BarrierOnWrite ||
-                (lock_step && action == BarrierAction::BarrierOnRead)) {
+            const auto known = program.disjoint_stores.find(&inst);
+            const bool is_known = known != program.disjoint_stores.end();
+            const bool after_write = action == BarrierAction::BarrierOnRead;
+            const bool apart = after_write && is_known && !stores.empty() && !StoresOverlap(stores, known->second);
+            if (action == BarrierAction::BarrierOnWrite || (lock_step && after_write && !apart)) {
                 IR::IREmitter ir{*block, BarrierPointBefore(block, at)};
                 emit_barrier(ir);
+            }
+            if (!apart) {
+                stores.clear();
+            }
+            if (is_known) {
+                stores.push_back(&known->second);
             }
             action = BarrierAction::BarrierOnRead;
         }
@@ -185,7 +224,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
             if (node.type == IR::AbstractSyntaxNode::Type::Block) {
                 const bool predicated = program.predicated_blocks.contains(node.data.block);
-                EmitBarrierInBlock(node.data.block, !predicated, predicated);
+                EmitBarrierInBlock(program, node.data.block, !predicated, predicated);
             }
         }
         return;
@@ -220,7 +259,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
             continue;
         }
         if (node.type == Type::Block && divergence_depth == 0) {
-            EmitBarrierInBlock(node.data.block, false,
+            EmitBarrierInBlock(program, node.data.block, false,
                                program.predicated_blocks.contains(node.data.block));
         }
     }

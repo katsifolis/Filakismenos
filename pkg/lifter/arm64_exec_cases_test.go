@@ -894,3 +894,98 @@ func TestExecLockSplitOperands(t *testing.T) {
 	)
 	runExecCases(t, cases)
 }
+
+// Every shape of a memory operand: base, index with each scale, no base, and displacements that
+// fit an ADD/SUB immediate or do not. Each is computed (LEA), loaded, stored and loaded over the
+// registers its own address uses, which must be read before they are written.
+func TestExecAddressing(t *testing.T) {
+	const mid = execMemBase + 0xc00
+	const high = execMemBase + 0x1800
+	mem := make([]byte, execMemSize)
+	for i := range mem {
+		mem[i] = byte(i*37 + i>>8)
+	}
+	var cases []execCase
+	// modrm is ModRM without its reg field, tail the SIB byte and displacement.
+	add := func(name, rex string, modrm byte, tail string, regs map[x86asm.Reg]uint64) {
+		for _, op := range []struct {
+			name, code string
+			reg        byte
+		}{
+			{"lea rdx", "8d", 2}, {"mov rdx, m", "8b", 2}, {"mov m, rdx", "89", 2}, {"add m, rdx", "01", 2},
+			{"mov rcx, m", "8b", 1}, {"mov rdi, m", "8b", 7}, {"lea rcx", "8d", 1}, {"lea rdi", "8d", 7},
+		} {
+			r := map[x86asm.Reg]uint64{x86asm.RDX: 0x1122334455667788}
+			for k, v := range regs {
+				r[k] = v
+			}
+			cases = append(cases, execCase{
+				name: op.name + " " + name,
+				code: []string{rex + op.code + fmt.Sprintf("%02x", modrm|op.reg<<3) + tail},
+				regs: r,
+				mem:  map[int][]byte{0: mem},
+			})
+		}
+	}
+	for _, d := range []struct {
+		name string
+		mod  byte
+		tail string
+		base uint64
+	}{
+		{"", 0x00, "", mid},
+		{"+0x15", 0x40, "15", mid},
+		{"-8", 0x40, "f8", mid},
+		{"+0x1234", 0x80, "34120000", mid},
+		{"-0x1234", 0x80, "ccedffff", high},
+	} {
+		rdi := map[x86asm.Reg]uint64{x86asm.RDI: d.base}
+		add("[rdi"+d.name+"]", "48", d.mod|7, d.tail, rdi)
+		add("[r14"+d.name+"]", "49", d.mod|6, d.tail, map[x86asm.Reg]uint64{x86asm.R14: d.base})
+		for scale := byte(0); scale < 4; scale++ {
+			sib := fmt.Sprintf("%02x", scale<<6|1<<3|7)
+			add(fmt.Sprintf("[rdi+%d*rcx%s]", 1<<scale, d.name), "48", d.mod|4, sib+d.tail,
+				map[x86asm.Reg]uint64{x86asm.RDI: d.base, x86asm.RCX: 0x13})
+			add(fmt.Sprintf("[rdi+%d*rcx%s], negative index", 1<<scale, d.name), "48", d.mod|4, sib+d.tail,
+				map[x86asm.Reg]uint64{x86asm.RDI: d.base, x86asm.RCX: ^uint64(4)})
+		}
+	}
+	add("[rsp]", "48", 0x04, "24", nil)
+	add("[rsp+0x20]", "48", 0x44, "2420", nil)
+	for scale := byte(0); scale < 4; scale++ {
+		for _, tail := range []string{"00000000", "10000000", "34120000"} {
+			add(fmt.Sprintf("[%d*rcx+0x%s]", 1<<scale, tail), "48", 0x04, fmt.Sprintf("%02x", scale<<6|1<<3|5)+tail,
+				map[x86asm.Reg]uint64{x86asm.RCX: mid >> scale})
+		}
+	}
+	runExecCases(t, cases)
+}
+
+// Plain loads, stores and read-modify-writes at every offset around a 16-byte boundary: a
+// crossing access takes the out-of-line form, which must rejoin the instruction's code.
+func TestExecOrderedAccessOffsets(t *testing.T) {
+	src := make([]byte, 0x40)
+	for i := range src {
+		src[i] = byte(0x81 + 13*i)
+	}
+	ops := []struct{ name, code string }{
+		{"mov ax, [rdi+d]", "668b47"}, {"mov eax, [rdi+d]", "8b47"}, {"mov rax, [rdi+d]", "488b47"},
+		{"movzx eax, word [rdi+d]", "0fb747"}, {"movsx rax, word [rdi+d]", "480fbf47"}, {"movsxd rax, dword [rdi+d]", "486347"},
+		{"mov [rdi+d], cx", "66894f"}, {"mov [rdi+d], ecx", "894f"}, {"mov [rdi+d], rcx", "48894f"},
+		{"add [rdi+d], cx", "66014f"}, {"add [rdi+d], ecx", "014f"}, {"adc [rdi+d], rcx", "48114f"},
+		{"cmp rcx, [rdi+d]", "483b4f"}, {"sub rax, [rdi+d]", "482b47"},
+	}
+	var cases []execCase
+	for _, op := range ops {
+		for d := 0; d < 0x20; d++ {
+			cases = append(cases, execCase{
+				name:  fmt.Sprintf("%s, d = %d", op.name, d),
+				code:  []string{fmt.Sprintf("%s%02x", op.code, d)},
+				regs:  map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100, x86asm.RCX: 0x8123456789abcdef, x86asm.RAX: 0x1122334455667788},
+				flags: fCF,
+				mem:   map[int][]byte{0x100: src},
+			})
+		}
+	}
+	runExecCases(t, cases)
+}

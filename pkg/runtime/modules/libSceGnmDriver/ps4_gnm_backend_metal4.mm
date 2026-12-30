@@ -67,11 +67,13 @@ Metal4Backend::Metal4Backend() {
 // 10 s instead of returning. The game leaves through _exit and is not affected.
 Metal4Backend::~Metal4Backend() {
     // Command buffers still being recorded are dropped, not committed.
-    for (TargetState& x : t_) {
-        if (x.renc) [x.renc endEncoding];
-        if (x.cenc) [x.cenc endEncoding];
-        if (x.cb) [x.cb endCommandBuffer];
-    }
+    for (TargetState& x : t_)
+        Do([&e = EncOf(x), cb = x.cb] {
+            [e.renc endEncoding];
+            [e.cenc endEncoding];
+            [cb endCommandBuffer];
+        });
+    thread_.reset(); // everything recorded has run
     const long long secs = (long long)std::chrono::duration_cast<std::chrono::seconds>(kFeedbackDrainTimeout).count();
     {
         std::unique_lock<std::mutex> lk(seq_mu_);
@@ -104,6 +106,11 @@ bool Metal4Backend::Init(id<MTLDevice> dev, std::string* why) {
     if (![dev supportsFamily:MTLGPUFamilyMetal4]) {
         if (why) *why = "the GPU does not support MTLGPUFamilyMetal4";
         return false;
+    }
+    shader_times_ = getenv("PS4_GNM_SHADER_TIMES") && dev.queryTimestampFrequency;
+    if (shader_times_ || (getenv("PS4_GNM_ENCODER_TIMES") && dev.queryTimestampFrequency)) {
+        times_ = std::make_unique<EncoderTimes>();
+        ns_per_tick_ = 1e9 / dev.queryTimestampFrequency;
     }
     // a pool per work item: CommitDoneFn and the fence actions it runs autorelease (the failure
     // path's error description among them), and the worker of a busy queue may not drain its own
@@ -163,6 +170,14 @@ bool Metal4Backend::Init(id<MTLDevice> dev, std::string* why) {
     full_barriers_ = EnvOn("PS4_GNM_MTL4_FULL_BARRIERS");
     no_barriers_ = EnvOn("PS4_GNM_MTL4_NO_BARRIERS");
     check_residency_ = EnvOn("PS4_GNM_RESIDENCY_CHECK");
+    if (EnvOn("PS4_GNM_METAL_THREAD")) {
+        // the GPU times read the encoders' labels and count their timestamps while encoding; a GPU
+        // trace starts right after a commit and must not hold work recorded before it
+        const bool use = !times_ && !EnvOn("MTL_CAPTURE_ENABLED");
+        if (use) thread_ = std::make_unique<GnmCommandThread>();
+        fprintf(stderr, "[gnm-draw] PS4_GNM_METAL_THREAD=1: %s\n",
+                use ? "Metal calls on a thread of their own" : "ignored, GPU times are measured or GPU traces enabled");
+    }
     return true;
 }
 
@@ -187,9 +202,18 @@ void Metal4Backend::Recycle() {
         Part p = std::move(busy_.front().first);
         busy_.pop_front();
         busy_popped_++;
-        [p.alloc reset];
+        if (thread_) {
+            // Submit could not know the recorded size yet; a reset gives nothing back, so it is the
+            // size after it too. The reset follows the commit that may still be returning there.
+            NoteAllocatorSize(p);
+            if (p.fresh && !p.rendered) NoteFreshSize(p.bytes);
+            p.fresh = false;
+            Do([alloc = p.alloc] { [alloc reset]; });
+        } else {
+            [p.alloc reset];
+            NoteAllocatorSize(p);
+        }
         p.keep.clear(); // the GPU is done with what the part's encoders used
-        NoteAllocatorSize(p);
         resets_.fetch_add(1, std::memory_order_relaxed);
         if (p.bytes <= limit) {
             free_small_.push_back(std::move(p));
@@ -220,6 +244,7 @@ void Metal4Backend::Recycle() {
         chunks_free_.push_back(chunks_busy_.front().buf);
         chunks_busy_.pop_front();
     }
+    std::lock_guard<std::mutex> lk(sets_mu_);
     res_.Retire(done);
 }
 
@@ -319,8 +344,11 @@ void Metal4Backend::BeginPart(GnmCmdTarget t, NSString* label) {
     TargetState& x = t_[(int)t];
     x.part = AcquirePart(t);
     x.cb = x.part.cb;
-    [x.cb beginCommandBufferWithAllocator:x.part.alloc];
-    x.cb.label = label;
+    x.label = label;
+    Do([cb = x.part.cb, alloc = x.part.alloc, label] {
+        [cb beginCommandBufferWithAllocator:alloc];
+        cb.label = label;
+    });
     x.work = false;
 }
 
@@ -390,6 +418,7 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
     const int nt = q ? 1 : 2;
     Group& g = grp_[q];
     id<MTL4CommandBuffer> list[2];
+    std::array<std::shared_ptr<Timings>, 2> timings;
     NSUInteger n = 0;
     bool committed[3] = {false, false, false};
     for (int i = 0; i < nt; ++i) {
@@ -407,12 +436,15 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
                     t == GnmCmdTarget::Main ? "main" : t == GnmCmdTarget::Upload ? "upload" : "async compute");
             abort();
         }
-        [x.cb endCommandBuffer];
+        if (times_) timings[n] = std::move(x.timing);
+        Do([cb = x.cb] { [cb endCommandBuffer]; });
         list[n++] = x.cb;
-        NoteAllocatorSize(x.part);
-        if (x.part.fresh) {
-            if (!x.part.rendered) NoteFreshSize(x.part.bytes); // the estimate is of compute-only parts
-            x.part.fresh = false;
+        if (!thread_) { // else its size is known once it has been recorded (Recycle)
+            NoteAllocatorSize(x.part);
+            if (x.part.fresh) {
+                if (!x.part.rendered) NoteFreshSize(x.part.bytes); // the estimate is of compute-only parts
+                x.part.fresh = false;
+            }
         }
         last_rendered_[(int)t] = x.part.rendered;
         if (t == GnmCmdTarget::Main && frame_idx_ < kFrameParts) frame_cur_[frame_idx_++] = x.part.rendered;
@@ -453,22 +485,40 @@ void Metal4Backend::Submit(int q, bool final, uint64_t seq, bool with_main, GnmC
         std::lock_guard<std::mutex> lk(flight_mu_);
         flight_.push_back({seq, q});
     }
-    res_.Commit(); // every allocation the parts use is in a set before the queue sees them
+    {
+        std::lock_guard<std::mutex> lk(sets_mu_);
+        res_.Commit(); // every allocation the parts use is in a set before the queue sees them
+    }
     id<MTL4CommandQueue> queue = Queue(q);
     if (n) {
         MTL4CommitOptions* opts = [MTL4CommitOptions new];
-        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { OnFeedback(gid, fb); }];
-        [queue commit:list count:n options:opts];
+        if (times_) {
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                if (!fb.error) {
+                    for (const auto& t : timings)
+                        if (t) Resolve(*t);
+                }
+                OnFeedback(gid, fb);
+            }];
+        } else {
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { OnFeedback(gid, fb); }];
+        }
+        Do([this, queue, opts, n, first = list[0], second = list[1]] {
+            const id<MTL4CommandBuffer> cbs[2] = {first, second};
+            std::lock_guard<std::mutex> lk(sets_mu_);
+            [queue commit:cbs count:n options:opts];
+        });
         commits_.fetch_add(1, std::memory_order_relaxed);
         if (!final) split_commits_.fetch_add(1, std::memory_order_relaxed);
     }
     for (int t = 0; t < 3; ++t) {
         if (!committed[t]) continue;
-        for (auto& [ev, v] : t_[t].signals) [queue signalEvent:ev value:v];
+        for (auto& [ev, v] : t_[t].signals) Do([queue, ev = ev, v = v] { [queue signalEvent:ev value:v]; });
         t_[t].signals.clear();
     }
+    if (final) Do([queue, timeline = q ? async_timeline_ : timeline_, seq] { [queue signalEvent:timeline value:seq]; });
+    Kick();
     if (!final) return;
-    [queue signalEvent:(q ? async_timeline_ : timeline_) value:seq];
     last_seq_ = seq;
     for (size_t at : g.busy_at) busy_[at - busy_popped_].second = seq;
     g.busy_at.clear();
@@ -513,12 +563,12 @@ void Metal4Backend::Split() {
     }
     if (cur_ == GnmCmdTarget::AsyncCompute) {
         TargetState& a = t_[(int)GnmCmdTarget::AsyncCompute];
-        NSString* label = a.cb.label;
+        NSString* label = a.label;
         Submit(1, false, 0, false, nullptr, nullptr);
         BeginPart(GnmCmdTarget::AsyncCompute, label);
         return;
     }
-    NSString* labels[2] = {t_[0].cb.label, t_[1].cb.label};
+    NSString* labels[2] = {t_[0].label, t_[1].label};
     const bool open[2] = {t_[0].cb != nil, t_[1].cb != nil};
     Submit(0, false, 0, true, nullptr, nullptr);
     for (int t = 0; t < 2; ++t)
@@ -603,14 +653,16 @@ void Metal4Backend::QueueSignal(id<MTLSharedEvent> ev, uint64_t value) {
         return;
     }
     UploadFirst();
-    [Queue(QueueOf(cur_)) signalEvent:ev value:value];
+    Do([queue = Queue(QueueOf(cur_)), ev, value] { [queue signalEvent:ev value:value]; });
+    Kick();
 }
 
 void Metal4Backend::QueueWait(id<MTLSharedEvent> ev, uint64_t value) {
     TargetState& x = Cur();
     if (x.work || !x.signals.empty()) Split(); // the uploads too
     else UploadFirst();
-    [Queue(QueueOf(cur_)) waitForEvent:ev value:value];
+    Do([queue = Queue(QueueOf(cur_)), ev, value] { [queue waitForEvent:ev value:value]; });
+    Kick();
 }
 
 // The current target is Main and Upload holds recorded work or signals: commit Upload alone (a
@@ -618,7 +670,7 @@ void Metal4Backend::QueueWait(id<MTLSharedEvent> ev, uint64_t value) {
 void Metal4Backend::UploadFirst() {
     TargetState& u = t_[(int)GnmCmdTarget::Upload];
     if (cur_ != GnmCmdTarget::Main || !u.cb || (!u.work && u.signals.empty())) return;
-    NSString* label = u.cb.label;
+    NSString* label = u.label;
     Submit(0, false, 0, false, nullptr, nullptr);
     BeginPart(GnmCmdTarget::Upload, label);
 }
@@ -674,18 +726,8 @@ void Metal4Backend::CheckResident(id<MTLResource> r, const char* what) {
                 (unsigned long)((id<MTLTexture>)r).height, (unsigned long)((id<MTLTexture>)r).pixelFormat);
 }
 
-bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
-    if (check_residency_) {
-        for (int i = 0; i < 8; ++i) {
-            CheckResident(d.color[i].tex, "attachment");
-            if (d.color[i].store == GnmStore::MultisampleResolve) CheckResident(d.color[i].resolve, "resolve attachment");
-        }
-        CheckResident(d.depth.tex, "attachment");
-        CheckResident(d.stencil.tex, "attachment");
-        if (d.visibility) CheckResident(d.visibility, "visibility result buffer");
-    }
-    BeforeWork();
-    TargetState& x = Cur();
+// The Metal 4 form of a render pass.
+static MTL4RenderPassDescriptor* RenderPassOf(const GnmPassDesc& d) {
     MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
     for (int i = 0; i < 8; ++i) {
         const GnmAttachment& a = d.color[i];
@@ -721,22 +763,47 @@ bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
         rp.visibilityResultBuffer = d.visibility;
         rp.visibilityResultType = MTLVisibilityResultTypeReset; // as Metal 3: reset when the encoder is made
     }
-    x.renc = [x.cb renderCommandEncoderWithDescriptor:rp];
+    return rp;
+}
+
+bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
+    if (check_residency_) {
+        for (int i = 0; i < 8; ++i) {
+            CheckResident(d.color[i].tex, "attachment");
+            if (d.color[i].store == GnmStore::MultisampleResolve) CheckResident(d.color[i].resolve, "resolve attachment");
+        }
+        CheckResident(d.depth.tex, "attachment");
+        CheckResident(d.stencil.tex, "attachment");
+        if (d.visibility) CheckResident(d.visibility, "visibility result buffer");
+    }
+    BeforeWork();
+    TargetState& x = Cur();
+    // d's textures: the caller's until this returns, then Keep's
+    Do([this, &e = EncOf(x), &tables = x.table, cb = x.cb, d, label = (NSString*)d.label, visibility = (id<MTLBuffer>)d.visibility] {
+        (void)visibility;
+        e.renc = [cb renderCommandEncoderWithDescriptor:RenderPassOf(d)];
+        if (!e.renc) {
+            if (thread_) fprintf(stderr, "[gnm-draw] a render encoder could not be made; its pass is not drawn\n");
+            return;
+        }
+        if (label) e.renc.label = label;
+        [e.renc setArgumentTable:tables[(int)GnmStage::Vertex] atStages:MTLRenderStageVertex];
+        [e.renc setArgumentTable:tables[(int)GnmStage::Fragment] atStages:MTLRenderStageFragment];
+        // what Metal 3 orders between encoders by itself: everything before (render, compute, copies) first
+        if (!no_barriers_)
+            [e.renc barrierAfterQueueStages:kAllStages beforeStages:MTLStageVertex | MTLStageFragment
+                          visibilityOptions:kGuestVisibility];
+    });
     x.part.rendered = true;
-    if (!x.renc) return false; // as Metal3Backend: no encoder, no serial change
+    if (!thread_ && !EncOf(x).renc) return false; // as Metal3Backend: no encoder, no serial change
+    x.renc = true;
     for (int i = 0; i < 8; ++i) {
         Keep(x, d.color[i].tex);
         if (d.color[i].store == GnmStore::MultisampleResolve) Keep(x, d.color[i].resolve);
     }
     Keep(x, d.depth.tex);
     Keep(x, d.stencil.tex);
-    if (d.label) x.renc.label = d.label;
-    [x.renc setArgumentTable:x.table[(int)GnmStage::Vertex] atStages:MTLRenderStageVertex];
-    [x.renc setArgumentTable:x.table[(int)GnmStage::Fragment] atStages:MTLRenderStageFragment];
-    // what Metal 3 orders between encoders by itself: everything before (render, compute, copies) first
-    if (!no_barriers_)
-        [x.renc barrierAfterQueueStages:kAllStages beforeStages:MTLStageVertex | MTLStageFragment
-                      visibilityOptions:kGuestVisibility];
+    if (times_ && !shader_times_) Timestamp(x, false, "render");
     NoteEncoderOpened(GnmEncoder::Render);
     return true;
 }
@@ -750,22 +817,31 @@ bool Metal4Backend::BeginRender(const GnmPassDesc& d) {
 // after writes, a write after writes and reads). gnm_backend_alias_test checks it on this backend
 // (its ordered tries pass here only through these barriers).
 
+// Opens target x's compute encoder, with its argument table and the barrier after everything before.
+bool Metal4Backend::OpenCompute(TargetState& x) {
+    Do([this, &e = EncOf(x), &tables = x.table, cb = x.cb] {
+        e.cenc = [cb computeCommandEncoder];
+        if (!e.cenc && thread_) fprintf(stderr, "[gnm-draw] a compute encoder could not be made; its work is not done\n");
+        [e.cenc setArgumentTable:tables[(int)GnmStage::Compute]];
+        if (!no_barriers_)
+            [e.cenc barrierAfterQueueStages:kAllStages beforeStages:MTLStageDispatch | MTLStageBlit
+                          visibilityOptions:kGuestVisibility];
+    });
+    return x.cenc = thread_ || EncOf(x).cenc;
+}
+
 // Copies are on a compute encoder (Metal 4 has no blit encoder). It starts with a barrier after
 // every stage of earlier encoders: what Metal 3 orders between encoders by itself.
 void Metal4Backend::BeginCopies() {
     BeforeWork();
     TargetState& x = Cur();
-    x.cenc = [x.cb computeCommandEncoder];
-    if (!x.cenc) {
+    if (!OpenCompute(x)) {
         NoteEncoderOpened(GnmEncoder::None);
         return;
     }
-    [x.cenc setArgumentTable:x.table[(int)GnmStage::Compute]];
-    if (!no_barriers_)
-        [x.cenc barrierAfterQueueStages:kAllStages beforeStages:MTLStageDispatch | MTLStageBlit
-                      visibilityOptions:kGuestVisibility];
     x.serial = false;
-    x.copied = x.dispatched = false;
+    x.barrier_due = x.dispatched = false;
+    if (times_ && !shader_times_) Timestamp(x, false, "copy");
     NoteEncoderOpened(GnmEncoder::Copy);
 }
 
@@ -775,42 +851,53 @@ void Metal4Backend::BeginCopies() {
 void Metal4Backend::BeginCompute(bool serial) {
     BeforeWork();
     TargetState& x = Cur();
-    x.cenc = [x.cb computeCommandEncoder];
-    if (!x.cenc) {
+    if (!OpenCompute(x)) {
         NoteEncoderOpened(GnmEncoder::None);
         return;
     }
-    [x.cenc setArgumentTable:x.table[(int)GnmStage::Compute]];
-    if (!no_barriers_)
-        [x.cenc barrierAfterQueueStages:kAllStages beforeStages:MTLStageDispatch | MTLStageBlit
-                      visibilityOptions:kGuestVisibility];
     x.serial = serial;
-    x.copied = x.dispatched = false;
+    x.barrier_due = x.dispatched = false;
+    if (times_ && !shader_times_) Timestamp(x, false, "compute");
     NoteEncoderOpened(GnmEncoder::Compute);
 }
 
-void Metal4Backend::SetComputePipeline(id<MTLComputePipelineState> p) { [Cur().cenc setComputePipelineState:p]; }
+void Metal4Backend::SetComputePipeline(id<MTLComputePipelineState> p) {
+    Do([&e = EncOf(Cur()), p] { [e.cenc setComputePipelineState:p]; });
+}
 
 // A barrier between the dispatch and blit stages of the open compute encoder; nothing ran since.
 void Metal4Backend::EncoderBarrier(TargetState& x) {
-    [x.cenc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit
-                    visibilityOptions:kGuestVisibility];
-    x.copied = x.dispatched = false;
+    ++encoder_barriers_;
+    Do([&e = EncOf(x)] {
+        [e.cenc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit
+                      beforeEncoderStages:MTLStageDispatch | MTLStageBlit
+                        visibilityOptions:kGuestVisibility];
+    });
+    x.barrier_due = x.dispatched = false;
 }
 
-// Copies and dispatches inside one compute encoder are separated by barriers (the spec's
-// synchronisation rule; Metal 3's blit encoder orders dependent copies by itself): before a
-// dispatch if a copy ran since the last barrier, before a copy if anything ran. Dispatches after
-// dispatches are ordered by the renderer's Barrier calls (or a serial encoder), as on Metal 3.
+// A copy orders both sides. A dispatch only waits for another dispatch when requested.
+// Defer that wait until the consumer so repeated requests and a following copy share it.
+// If the encoder ends first, the next encoder's queue barrier already covers the work.
 void Metal4Backend::BeforeDispatch(TargetState& x) {
-    if (x.copied) EncoderBarrier(x);
+    if (x.barrier_due) EncoderBarrier(x);
+    if (x.shader) {
+        char label[32];
+        snprintf(label, sizeof(label), "CS 0x%llx", (unsigned long long)x.shader);
+        Timestamp(x, false, label);
+    }
 }
 void Metal4Backend::BeforeCopy(TargetState& x) {
-    if (x.copied || x.dispatched) EncoderBarrier(x);
+    if (x.barrier_due || x.dispatched) EncoderBarrier(x);
+    x.barrier_due = true;
 }
 
 // After a dispatch: a serial encoder's barrier, or the debug mode's (PS4_GNM_MTL4_FULL_BARRIERS).
 void Metal4Backend::AfterDispatch(TargetState& x) {
+    if (x.shader) {
+        Timestamp(x, true);
+        x.shader = 0;
+    }
     x.dispatched = true;
     if (x.serial || full_barriers_) EncoderBarrier(x);
 }
@@ -829,7 +916,7 @@ void Metal4Backend::Dispatch(MTLSize groups, MTLSize tpt) {
     BeforeCommand();
     TargetState& x = Cur();
     BeforeDispatch(x);
-    [x.cenc dispatchThreadgroups:groups threadsPerThreadgroup:tpt];
+    Do([&e = EncOf(x), groups, tpt] { [e.cenc dispatchThreadgroups:groups threadsPerThreadgroup:tpt]; });
     AfterDispatch(x);
 }
 
@@ -837,7 +924,7 @@ void Metal4Backend::DispatchThreads(MTLSize threads, MTLSize tpt) {
     BeforeCommand();
     TargetState& x = Cur();
     BeforeDispatch(x);
-    [x.cenc dispatchThreads:threads threadsPerThreadgroup:tpt];
+    Do([&e = EncOf(x), threads, tpt] { [e.cenc dispatchThreads:threads threadsPerThreadgroup:tpt]; });
     AfterDispatch(x);
 }
 
@@ -848,7 +935,9 @@ void Metal4Backend::DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize t
     if (check_residency_) CheckResident(args, "indirect buffer");
     TargetState& x = Cur();
     BeforeDispatch(x);
-    [x.cenc dispatchThreadgroupsWithIndirectBuffer:args.gpuAddress + off threadsPerThreadgroup:tpt];
+    Do([&e = EncOf(x), at = args.gpuAddress + off, tpt] {
+        [e.cenc dispatchThreadgroupsWithIndirectBuffer:at threadsPerThreadgroup:tpt];
+    });
     AfterDispatch(x);
 }
 
@@ -858,18 +947,20 @@ void Metal4Backend::DispatchIndirect(id<MTLBuffer> args, uint64_t off, MTLSize t
 void Metal4Backend::Barrier(uint32_t after, uint32_t before, uint8_t) {
     TargetState& x = Cur();
     if (x.cenc) {
-        const MTLStages s = MTLStageDispatch | MTLStageBlit;
-        const MTLStages a = (MTLStages)after & s, b = (MTLStages)before & s;
-        [x.cenc barrierAfterEncoderStages:a ? a : s beforeEncoderStages:b ? b : s
-                        visibilityOptions:kGuestVisibility];
-        if (a == s && b == s) x.copied = x.dispatched = false; // a full one orders everything before it
+        // Blit dependencies are automatic in BeforeCopy and BeforeDispatch.
+        const auto dispatch = [](uint32_t stages) {
+            return (stages & kGnmStageDispatch) || !(stages & kGnmStageBlit);
+        };
+        if (x.dispatched && dispatch(after) && dispatch(before)) x.barrier_due = true;
     } else if (x.renc) {
         // inside a render pass: vertex / fragment stages as given (none given: vertex), as the
         // rect list's capture -> expansion barrier (vertex -> vertex)
         const MTLStages s = MTLStageVertex | MTLStageFragment;
         const MTLStages a = (MTLStages)after & s, b = (MTLStages)before & s;
-        [x.renc barrierAfterEncoderStages:a ? a : MTLStageVertex beforeEncoderStages:b ? b : MTLStageVertex
-                        visibilityOptions:kGuestVisibility];
+        Do([&e = EncOf(x), a, b] {
+            [e.renc barrierAfterEncoderStages:a ? a : MTLStageVertex beforeEncoderStages:b ? b : MTLStageVertex
+                            visibilityOptions:kGuestVisibility];
+        });
     }
 }
 
@@ -882,8 +973,9 @@ void Metal4Backend::CopyTexture(id<MTLTexture> src, id<MTLTexture> dst) {
     Keep(x, src);
     Keep(x, dst);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src toTexture:dst];
-    x.copied = true;
+    Do([&e = EncOf(x), src, dst] {
+        [e.cenc copyFromTexture:src toTexture:dst];
+    });
 }
 
 void Metal4Backend::CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer> dst, uint64_t dst_off, uint64_t n) {
@@ -891,8 +983,9 @@ void Metal4Backend::CopyBuffer(id<MTLBuffer> src, uint64_t src_off, id<MTLBuffer
     if (check_residency_) CheckResident(src, "copy source"), CheckResident(dst, "copy destination");
     TargetState& x = Cur();
     BeforeCopy(x);
-    [x.cenc copyFromBuffer:src sourceOffset:src_off toBuffer:dst destinationOffset:dst_off size:n];
-    x.copied = true;
+    Do([&e = EncOf(x), src, src_off, dst, dst_off, n] {
+        [e.cenc copyFromBuffer:src sourceOffset:src_off toBuffer:dst destinationOffset:dst_off size:n];
+    });
 }
 
 void Metal4Backend::FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint8_t value) {
@@ -900,8 +993,9 @@ void Metal4Backend::FillBuffer(id<MTLBuffer> dst, uint64_t off, uint64_t n, uint
     if (check_residency_) CheckResident(dst, "copy destination");
     TargetState& x = Cur();
     BeforeCopy(x);
-    [x.cenc fillBuffer:dst range:NSMakeRange(off, n) value:value];
-    x.copied = true;
+    Do([&e = EncOf(x), dst, off, n, value] {
+        [e.cenc fillBuffer:dst range:NSMakeRange(off, n) value:value];
+    });
 }
 
 void Metal4Backend::CopyTextureSlices(id<MTLTexture> src, uint32_t src_slice, id<MTLTexture> dst,
@@ -912,9 +1006,10 @@ void Metal4Backend::CopyTextureSlices(id<MTLTexture> src, uint32_t src_slice, id
     Keep(x, src);
     Keep(x, dst);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 toTexture:dst destinationSlice:0
-            destinationLevel:dst_level sliceCount:slices levelCount:1];
-    x.copied = true;
+    Do([&e = EncOf(x), src, src_slice, dst, dst_level, slices] {
+        [e.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 toTexture:dst destinationSlice:0
+                destinationLevel:dst_level sliceCount:slices levelCount:1];
+    });
 }
 
 void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, uint32_t src_level, MTLOrigin src_origin,
@@ -926,9 +1021,10 @@ void Metal4Backend::CopyTextureRegion(id<MTLTexture> src, uint32_t src_slice, ui
     Keep(x, src);
     Keep(x, dst);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:src_level sourceOrigin:src_origin sourceSize:size
-                  toTexture:dst destinationSlice:dst_slice destinationLevel:dst_level destinationOrigin:dst_origin];
-    x.copied = true;
+    Do([&e = EncOf(x), src, src_slice, src_level, src_origin, size, dst, dst_slice, dst_level, dst_origin] {
+        [e.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:src_level sourceOrigin:src_origin sourceSize:size
+                      toTexture:dst destinationSlice:dst_slice destinationLevel:dst_level destinationOrigin:dst_origin];
+    });
 }
 
 void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTLBuffer> dst, uint64_t row_bytes,
@@ -938,10 +1034,11 @@ void Metal4Backend::CopyTextureToBuffer(id<MTLTexture> src, MTLSize size, id<MTL
     TargetState& x = Cur();
     Keep(x, src);
     BeforeCopy(x);
-    [x.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:origin
-                 sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
-   destinationBytesPerImage:0];
-    x.copied = true;
+    Do([&e = EncOf(x), src, src_slice, origin, size, dst, dst_off, row_bytes] {
+        [e.cenc copyFromTexture:src sourceSlice:src_slice sourceLevel:0 sourceOrigin:origin
+                     sourceSize:size toBuffer:dst destinationOffset:dst_off destinationBytesPerRow:row_bytes
+       destinationBytesPerImage:0];
+    });
 }
 
 void Metal4Backend::CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes,
@@ -951,16 +1048,21 @@ void Metal4Backend::CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uin
     TargetState& x = Cur();
     Keep(x, dst);
     BeforeCopy(x);
-    [x.cenc copyFromBuffer:src sourceOffset:src_off sourceBytesPerRow:row_bytes sourceBytesPerImage:image_bytes
-                sourceSize:size toTexture:dst destinationSlice:slice destinationLevel:level destinationOrigin:origin];
-    x.copied = true;
+    Do([&e = EncOf(x), src, src_off, row_bytes, image_bytes, size, dst, slice, level, origin] {
+        [e.cenc copyFromBuffer:src sourceOffset:src_off sourceBytesPerRow:row_bytes sourceBytesPerImage:image_bytes
+                    sourceSize:size toTexture:dst destinationSlice:slice destinationLevel:level destinationOrigin:origin];
+    });
 }
 
-void Metal4Backend::SetRenderPipeline(id<MTLRenderPipelineState> p) { [Cur().renc setRenderPipelineState:p]; }
-void Metal4Backend::SetDepthStencil(id<MTLDepthStencilState> d) { [Cur().renc setDepthStencilState:d]; }
+void Metal4Backend::SetRenderPipeline(id<MTLRenderPipelineState> p) {
+    Do([&e = EncOf(Cur()), p] { [e.renc setRenderPipelineState:p]; });
+}
+void Metal4Backend::SetDepthStencil(id<MTLDepthStencilState> d) {
+    Do([&e = EncOf(Cur()), d] { [e.renc setDepthStencilState:d]; });
+}
 
 void Metal4Backend::SetVisibilityResultMode(MTLVisibilityResultMode mode, uint64_t offset) {
-    [Cur().renc setVisibilityResultMode:mode offset:offset];
+    Do([&e = EncOf(Cur()), mode, offset] { [e.renc setVisibilityResultMode:mode offset:offset]; });
 }
 
 // Metal 4 takes buffers by address, and an index buffer with its length (index_length: the bytes
@@ -972,29 +1074,39 @@ void Metal4Backend::Draw(const GnmDraw& d) {
         if (d.kind == GnmDrawKind::Indirect || d.kind == GnmDrawKind::IndexedIndirect)
             CheckResident(d.indirect_buffer, "indirect buffer");
     }
-    TargetState& x = Cur();
+    // the buffers' addresses now, the call later: the buffers themselves are the residency sets'
+    const uint64_t index = d.index_buffer ? d.index_buffer.gpuAddress + d.index_offset : 0;
+    const uint64_t indirect = d.indirect_buffer ? d.indirect_buffer.gpuAddress + d.indirect_offset : 0;
+    Encoders& e = EncOf(Cur());
     switch (d.kind) {
     case GnmDrawKind::Direct:
-        [x.renc drawPrimitives:d.prim vertexStart:d.vertex_start vertexCount:d.count instanceCount:d.instances
-                  baseInstance:d.base_instance];
+        Do([&e, prim = d.prim, start = d.vertex_start, count = d.count, instances = d.instances, base = d.base_instance] {
+            [e.renc drawPrimitives:prim vertexStart:start vertexCount:count instanceCount:instances baseInstance:base];
+        });
         break;
     case GnmDrawKind::Indexed:
-        [x.renc drawIndexedPrimitives:d.prim indexCount:d.count indexType:d.index_type
-                          indexBuffer:d.index_buffer.gpuAddress + d.index_offset indexBufferLength:d.index_length
-                        instanceCount:d.instances baseVertex:d.base_vertex baseInstance:d.base_instance];
+        Do([&e, index, prim = d.prim, count = d.count, type = d.index_type, length = d.index_length,
+            instances = d.instances, base_vertex = d.base_vertex, base = d.base_instance] {
+            [e.renc drawIndexedPrimitives:prim indexCount:count indexType:type indexBuffer:index indexBufferLength:length
+                            instanceCount:instances baseVertex:base_vertex baseInstance:base];
+        });
         break;
     case GnmDrawKind::Indirect:
-        [x.renc drawPrimitives:d.prim indirectBuffer:d.indirect_buffer.gpuAddress + d.indirect_offset];
+        Do([&e, prim = d.prim, indirect] { [e.renc drawPrimitives:prim indirectBuffer:indirect]; });
         break;
     case GnmDrawKind::IndexedIndirect:
-        [x.renc drawIndexedPrimitives:d.prim indexType:d.index_type indexBuffer:d.index_buffer.gpuAddress + d.index_offset
-                    indexBufferLength:d.index_length indirectBuffer:d.indirect_buffer.gpuAddress + d.indirect_offset];
+        Do([&e, index, indirect, prim = d.prim, type = d.index_type, length = d.index_length] {
+            [e.renc drawIndexedPrimitives:prim indexType:type indexBuffer:index indexBufferLength:length
+                           indirectBuffer:indirect];
+        });
         break;
     }
     if (full_barriers_)
-        [x.renc barrierAfterEncoderStages:MTLStageVertex | MTLStageFragment
-                      beforeEncoderStages:MTLStageVertex | MTLStageFragment
-                        visibilityOptions:MTL4VisibilityOptionDevice];
+        Do([&e] {
+            [e.renc barrierAfterEncoderStages:MTLStageVertex | MTLStageFragment
+                          beforeEncoderStages:MTLStageVertex | MTLStageFragment
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+        });
 }
 
 // setBytes: Metal 4 has none. The bytes go into a 256 KiB shared chunk (resident, Builtin) at a
@@ -1027,33 +1139,87 @@ uint64_t Metal4Backend::BytesAddress(const void* p, size_t n) {
             res_.Add(b, GnmResidencyClass::Builtin);
         }
         g.chunk = Chunk{b, 0};
+        g.chunk_mem = (uint8_t*)b.contents;
+        g.chunk_addr = b.gpuAddress;
         off = 0;
     }
-    memcpy((uint8_t*)g.chunk.buf.contents + off, p, n);
+    memcpy(g.chunk_mem + off, p, n);
     g.chunk_used = off + n;
     g.chunk_dirty = true;
-    return g.chunk.buf.gpuAddress + off;
+    return g.chunk_addr + off;
+}
+
+// Each command buffer owns its counters through commit feedback. Capture vertex and
+// fragment separately so overlapping stages can share time just as on Metal 3.
+void Metal4Backend::Timestamp(TargetState& x, bool end, const char* fallback) {
+    constexpr NSUInteger capacity = 1024;
+    const Encoders& e = EncOf(x);
+    if (!x.timing) {
+        x.timing = std::make_shared<Timings>();
+        MTL4CounterHeapDescriptor* d = [MTL4CounterHeapDescriptor new];
+        d.type = MTL4CounterHeapTypeTimestamp;
+        d.count = 4 * capacity;
+        x.timing->heap = [dev_ newCounterHeapWithDescriptor:d error:nil];
+    }
+    auto& c = x.timing->cmd;
+    if (!end) {
+        c.labels.emplace_back(fallback);
+        c.render.push_back(x.renc);
+    } else if (!shader_times_) {
+        NSString* label = x.renc ? e.renc.label : e.cenc.label;
+        if (label.length) c.labels.back() = label.UTF8String;
+    }
+    id<MTL4CounterHeap> h = x.timing->heap;
+    if (!h || c.labels.size() > capacity) return;
+    const NSUInteger i = 4 * (c.labels.size() - 1) + end;
+    if (x.renc) {
+        [e.renc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:h atIndex:i];
+        [e.renc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:h atIndex:i + 2];
+    } else {
+        const auto granularity = shader_times_ ? MTL4TimestampGranularityPrecise : MTL4TimestampGranularityRelaxed;
+        [e.cenc writeTimestampWithGranularity:granularity intoHeap:h atIndex:i];
+    }
+}
+
+void Metal4Backend::Resolve(const Timings& t) {
+    const auto& c = t.cmd;
+    const size_t n = std::min<size_t>(c.labels.size(), t.heap.count / 4);
+    NSData* data = [t.heap resolveCounterRange:NSMakeRange(0, 4 * n)];
+    const auto* r = (const MTL4TimestampHeapEntry*)data.bytes;
+    const size_t timed = data.length == 4 * n * sizeof(*r) ? n : 0;
+    std::vector<EncoderTimes::Span> spans;
+    for (uint32_t i = 0; i < timed; ++i) {
+        for (size_t j = 4 * i; j < 4 * i + (c.render[i] ? 4 : 2); j += 2) {
+            uint64_t a = r[j].timestamp, b = r[j + 1].timestamp;
+            if (a && b > a) spans.push_back({a, b, i});
+        }
+    }
+    times_->Record(c, spans, timed, ns_per_tick_, shader_times_);
 }
 
 void Metal4Backend::EndEncoder() {
     TargetState& x = Cur();
-    if (x.renc) [x.renc endEncoding];
-    if (x.cenc) [x.cenc endEncoding];
-    x.renc = nil;
-    x.cenc = nil;
+    if (times_ && !shader_times_ && (x.renc || x.cenc)) Timestamp(x, true);
+    if (x.renc || x.cenc)
+        Do([&e = EncOf(x)] {
+            [e.renc endEncoding];
+            [e.cenc endEncoding];
+            e = Encoders{};
+        });
+    x.renc = x.cenc = false;
     NoteEncoderEnded();
 }
 
 void Metal4Backend::SetEncoderLabel(NSString* label) {
     TargetState& x = Cur();
-    if (x.renc) x.renc.label = label;
-    else if (x.cenc) x.cenc.label = label;
+    if (x.renc || x.cenc)
+        Do([&e = EncOf(x), label] {
+            e.renc.label = label;
+            e.cenc.label = label;
+        });
 }
 
-// ---- later tasks
-// DrawEncode: the fixed-function state the renderer found changed (GnmFixedBits)
-void Metal4Backend::SetFixed(const GnmFixedState& f, uint32_t changed) {
-    id<MTL4RenderCommandEncoder> e = Cur().renc;
+static void SetFixedOn(__unsafe_unretained id<MTL4RenderCommandEncoder> e, const GnmFixedState& f, uint32_t changed) {
     if (changed & kGnmFixedStencilRef) [e setStencilFrontReferenceValue:f.stencil_ref[0] backReferenceValue:f.stencil_ref[1]];
     if (changed & kGnmFixedViewport) [e setViewport:f.vp];
     if (changed & kGnmFixedScissor) [e setScissorRect:f.sc];
@@ -1064,33 +1230,43 @@ void Metal4Backend::SetFixed(const GnmFixedState& f, uint32_t changed) {
     if (changed & kGnmFixedBias) [e setDepthBias:f.bias[0] slopeScale:f.bias[1] clamp:f.bias[2]];
     if (changed & kGnmFixedBlend) [e setBlendColorRed:f.blend[0] green:f.blend[1] blue:f.blend[2] alpha:f.blend[3]];
 }
+// ---- later tasks
+// DrawEncode: the fixed-function state the renderer found changed (GnmFixedBits)
+void Metal4Backend::SetFixed(const GnmFixedState& f, uint32_t changed) {
+    Do([&enc = EncOf(Cur()), f, changed] { SetFixedOn(enc.renc, f, changed); });
+}
 // ---- bind ops: one argument table per target and stage (BeginRender binds the vertex and
 // fragment ones, BeginCompute / BeginCopies the compute one); the table is snapshotted at each
 // draw and dispatch, so it is written between them
 
+inline void Metal4Backend::BindAddress(TargetState& x, GnmStage st, uint32_t slot, uint64_t address) {
+    __unsafe_unretained id<MTL4ArgumentTable> table = x.table[(int)st]; // the backend's, for good
+    Do([table, address, slot] { [table setAddress:address atIndex:slot]; });
+}
 void Metal4Backend::OpBuffer(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLBuffer> buf, uint64_t off) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
     if (m->check_residency_) m->CheckResident(buf, "bind buffer");
     TargetState& x = m->Cur();
     const uint64_t base = buf ? buf.gpuAddress : 0;
     x.base[(int)st][slot] = base;
-    [x.table[(int)st] setAddress:base ? base + off : 0 atIndex:slot];
+    m->BindAddress(x, st, slot, base ? base + off : 0);
 }
 void Metal4Backend::OpBufferOffset(GnmBackend* b, GnmStage st, uint32_t slot, uint64_t off) {
-    TargetState& x = static_cast<Metal4Backend*>(b)->Cur();
+    Metal4Backend* m = static_cast<Metal4Backend*>(b);
+    TargetState& x = m->Cur();
     const uint64_t base = x.base[(int)st][slot];
     if (!base) { // as undefined as Metal 3's setBufferOffset after setBytes or without a buffer, but loud
         fprintf(stderr, "[gnm-draw] FATAL: Metal4Backend: BindBufferOffset on stage %d slot %u, which holds no buffer "
                         "(never bound, nil, or bytes)\n", (int)st, slot);
         abort();
     }
-    [x.table[(int)st] setAddress:base + off atIndex:slot];
+    m->BindAddress(x, st, slot, base + off);
 }
 void Metal4Backend::OpBytes(GnmBackend* b, GnmStage st, uint32_t slot, const void* p, size_t n) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
     TargetState& x = m->Cur();
     x.base[(int)st][slot] = 0;
-    [x.table[(int)st] setAddress:m->BytesAddress(p, n) atIndex:slot];
+    m->BindAddress(x, st, slot, m->BytesAddress(p, n));
 }
 void Metal4Backend::OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLTexture> t) {
     Metal4Backend* m = static_cast<Metal4Backend*>(b);
@@ -1098,11 +1274,14 @@ void Metal4Backend::OpTexture(GnmBackend* b, GnmStage st, uint32_t slot, __unsaf
     const MTLResourceID none = {};
     TargetState& x = m->Cur();
     Keep(x, t); // the table holds only its gpuResourceID
-    [x.table[(int)st] setTexture:t ? t.gpuResourceID : none atIndex:slot];
+    __unsafe_unretained id<MTL4ArgumentTable> table = x.table[(int)st];
+    m->Do([table, id = t ? t.gpuResourceID : none, slot] { [table setTexture:id atIndex:slot]; });
 }
 void Metal4Backend::OpSampler(GnmBackend* b, GnmStage st, uint32_t slot, __unsafe_unretained id<MTLSamplerState> s) {
     const MTLResourceID none = {};
-    [static_cast<Metal4Backend*>(b)->Cur().table[(int)st] setSamplerState:s ? s.gpuResourceID : none atIndex:slot];
+    Metal4Backend* m = static_cast<Metal4Backend*>(b);
+    __unsafe_unretained id<MTL4ArgumentTable> table = m->Cur().table[(int)st];
+    m->Do([table, id = s ? s.gpuResourceID : none, slot] { [table setSamplerState:id atIndex:slot]; });
 }
 // A resource reached through an argument buffer: Metal 4 has no useResource; a buffer is resident
 // because every window, arena chunk and built-in is in a residency set from its creation, a texture

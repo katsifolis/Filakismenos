@@ -74,6 +74,8 @@ struct Region {
     CondKind cond = CondKind::Lane; // an if's condition
     bool needs_wave = false;       // its code (nested regions included) needs the whole wave
     bool child_needs_wave = false; // a nested region needs it (or has lane reads in its header)
+    bool dropped_wave_use = false; // its code (nested regions included) had an operation that
+                                   // needed the whole wave and was found not to (DroppedWaveUse)
     bool scalar_writes = false;    // its code (nested regions included) writes scalar registers
     bool barrier_free = false;     // an if whose code needs no barrier in predicated mode
     bool children_barrier_free = true;
@@ -289,10 +291,10 @@ std::optional<size_t> WrittenOperand(IR::Opcode op) {
 
 class Pass {
 public:
-    Pass(IR::Program& program_, u32 num_threads, bool force_fallback_)
-        : program{program_}, syntax{program_.syntax_list}, uniformity{program_.info},
-          wave_uniformity{program_.info, true}, lds_needs_wave{num_threads == 64},
-          force_fallback{force_fallback_} {}
+    Pass(IR::Program& program_, const HwComputeRuntimeInfo& cs_, u32 num_threads, bool force_fallback_)
+        : program{program_}, syntax{program_.syntax_list}, uniformity{program_.info, &cs_.workgroup_size},
+          wave_uniformity{program_.info, &cs_.workgroup_size, true}, lds_needs_wave{num_threads == 64},
+          cs{cs_}, force_fallback{force_fallback_} {}
 
     void Run() {
         if (!BuildRegions()) {
@@ -636,8 +638,51 @@ private:
             if (op == IR::Opcode::InverseBallot || IsRegisterWrite(op)) {
                 return false;
             }
+            if (op == IR::Opcode::WriteLane) {
+                return LaneWriteIsRead(user);
+            }
             return !IsMaskPassThrough(op) || MixesLayouts(user);
         });
+    }
+
+    // Whether anything reads the VGPR a v_writelane writes, other than further v_writelanes of it
+    // that nothing reads either. A mask spilled to a VGPR lane has no reader left when every
+    // v_readlane of the lane was resolved to the mask itself (ReadLaneEliminationPass).
+    static bool LaneWriteIsRead(const IR::Inst& write) {
+        std::vector<const IR::Inst*> pending{&write};
+        std::unordered_set<const IR::Inst*> seen{&write};
+        const auto push = [&](const IR::Inst* inst) {
+            if (seen.insert(inst).second) {
+                pending.push_back(inst);
+            }
+        };
+        while (!pending.empty()) {
+            const IR::Inst* const inst = pending.back();
+            pending.pop_back();
+            for (const IR::Use& use : inst->Uses()) {
+                const IR::Opcode op = use.user->GetOpcode();
+                if (op == IR::Opcode::WriteLane && use.operand == 0) {
+                    push(use.user);
+                } else if (IsRegisterWrite(op)) {
+                    ForEachReachedRead(*use.user, push);
+                } else {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether the block had a v_readfirstlane that UniformReadFirstLanePass resolved, or has a
+    // ballot spilled to a VGPR lane nothing reads (LaneWriteIsRead).
+    bool DroppedWaveUse(const IR::Block* block) const {
+        return program.resolved_lane_reads.contains(block) ||
+               std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {
+                   return inst.GetOpcode() == IR::Opcode::Ballot &&
+                          WalkMask(inst, [](const IR::Inst& user) {
+                              return user.GetOpcode() == IR::Opcode::WriteLane;
+                          });
+               });
     }
 
     // A register the wave keeps once for all its lanes: an SGPR, SCC, a VCC half, M0, or a
@@ -969,7 +1014,7 @@ private:
                 wave_gotos.insert(id);
             }
         }
-        late_wave_uniformity.emplace(program.info, true, &wave_gotos);
+        late_wave_uniformity.emplace(program.info, &cs.workgroup_size, true, &wave_gotos);
     }
 
     // Marks the regions to predicate; false when there are none (and no lane reads to hoist).
@@ -999,6 +1044,7 @@ private:
                     }
                     region.scalar_writes |= IsScalarWrite(inst.GetOpcode());
                 }
+                region.dropped_wave_use |= DroppedWaveUse(BlockAt(b));
             }
         }
         // A nested region follows its parent in `regions`: the regions nested in one are done
@@ -1006,6 +1052,15 @@ private:
         // in it does (a loop or code that needs the whole wave).
         for (size_t r = regions.size(); r-- > 0;) {
             Region& region = regions[r];
+            // Without that operation the region can run per lane, unless its scalar state is read
+            // after it: a subgroup with no lane in the region would not have it.
+            if (region.dropped_wave_use && region.divergent && !region.needs_wave &&
+                !ScalarStateStaysInScope(region)) {
+                region.needs_wave = true;
+            }
+            if (region.parent >= 0) {
+                regions[region.parent].dropped_wave_use |= region.dropped_wave_use;
+            }
             if (CanHoistLaneReads(region)) {
                 region.hoisted = std::move(region.wave_insts);
                 region.wave_insts.clear();
@@ -1618,7 +1673,7 @@ private:
             if (!inst->MayHaveSideEffects() || IsUnwrappedSideEffect(op)) {
                 continue;
             }
-            if (predicated && IsSharedWrite(*inst)) {
+            if (predicated && IsSharedWrite(*inst) && !program.disjoint_stores.contains(inst)) {
                 WriteSharedInHalves(block, inst);
                 continue;
             }
@@ -1635,6 +1690,115 @@ private:
                 user->SetArg(operand, result);
             }
         }
+    }
+
+    // Evaluate only short, static LDS address expressions. Bound the walk even for shared DAGs.
+    static std::optional<u32> Address(IR::Value value, const std::array<u32, 3>& id, u32& budget) {
+        if (value.IsImmediate()) return value.U32();
+        if (!budget) return {};
+        --budget;
+        const auto* inst = value.Inst();
+        const auto op = inst->GetOpcode();
+        if (op == IR::Opcode::GetAttributeU32 &&
+            inst->Arg(0).Attribute() == IR::Attribute::LocalInvocationId) {
+            return id[inst->Arg(1).U32()];
+        }
+        if (op != IR::Opcode::IAdd32 && op != IR::Opcode::IMul32 &&
+            op != IR::Opcode::BitwiseAnd32 && op != IR::Opcode::ShiftLeftLogical32 &&
+            op != IR::Opcode::ShiftRightLogical32 &&
+            op != IR::Opcode::BitFieldSExtract && op != IR::Opcode::BitFieldUExtract) {
+            return {};
+        }
+        const auto a = Address(inst->Arg(0), id, budget);
+        const auto b = Address(inst->Arg(1), id, budget);
+        if (!a || !b) return {};
+        switch (op) {
+        case IR::Opcode::IAdd32: return *a + *b;
+        case IR::Opcode::IMul32: return *a * *b;
+        case IR::Opcode::BitwiseAnd32: return *a & *b;
+        case IR::Opcode::ShiftLeftLogical32:
+            if (*b < 32) return *a << *b;
+            break;
+        case IR::Opcode::ShiftRightLogical32:
+            if (*b < 32) return *a >> *b;
+            break;
+        default:
+            // A 24-bit multiply extracts the low bits of a positive tile coordinate.
+            if (!*b && inst->Arg(2).IsImmediate() && inst->Arg(2).U32() == 24 && *a < (1u << 23))
+                return *a;
+        }
+        return {};
+    }
+
+    // Evaluate a condition made of Address expressions; nullopt when it is not known.
+    static std::optional<bool> Condition(IR::Value value, const std::array<u32, 3>& id, u32& budget) {
+        if (value.IsImmediate()) return value.U1();
+        if (!budget) return {};
+        --budget;
+        const auto* inst = value.Inst();
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::ConditionRef: return Condition(inst->Arg(0), id, budget);
+        case IR::Opcode::LogicalNot: {
+            const auto a = Condition(inst->Arg(0), id, budget);
+            if (a) return !*a;
+            return {};
+        }
+        case IR::Opcode::LogicalAnd: {
+            const auto a = Condition(inst->Arg(0), id, budget);
+            const auto b = Condition(inst->Arg(1), id, budget);
+            if ((a && !*a) || (b && !*b)) return false;
+            if (a && b) return true;
+            return {};
+        }
+        case IR::Opcode::IEqual32: {
+            const auto a = Address(inst->Arg(0), id, budget);
+            const auto b = Address(inst->Arg(1), id, budget);
+            if (a && b) return *a == *b;
+            return {};
+        }
+        default: return {};
+        }
+    }
+
+    // Fills Program::disjoint_stores. Before the transform, while the ifs have their own
+    // conditions. A lane for which the condition of an if around the store is known to be false
+    // never stores: the store is masked by P, which holds that condition.
+    void FindDisjointStores() {
+        if (!lds_needs_wave || cs.shared_memory_size < 4) return;
+        FindInnermost();
+        for (const IR::Block* block : program.blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() != IR::Opcode::WriteSharedU32 || inst.Flags<bool>()) continue;
+                const auto region = innermost.find(block);
+                std::array<u32, 64> stores;
+                if (StoreAddresses(inst, region == innermost.end() ? -1 : region->second, stores)) {
+                    program.disjoint_stores.emplace(&inst, stores);
+                }
+            }
+        }
+    }
+
+    // The address each lane stores to; false when one is not known, not valid or not the lane's own.
+    bool StoreAddresses(const IR::Inst& inst, int region, std::array<u32, 64>& stores) const {
+        const auto [x, y, z] = cs.workgroup_size;
+        for (u32 lane = 0; lane < stores.size(); ++lane) {
+            const std::array<u32, 3> id{lane % x, lane / x % y, lane / (x * y)};
+            stores[lane] = IR::Program::NoStore;
+            bool runs = true;
+            for (int r = region; r >= 0 && runs; r = regions[r].parent) {
+                if (regions[r].type == NodeType::If) {
+                    u32 budget = 16;
+                    runs = Condition(syntax[regions[r].open].data.if_node.cond, id, budget).value_or(true);
+                }
+            }
+            if (!runs) continue;
+            u32 budget = 16;
+            const auto addr = Address(inst.Arg(0), id, budget);
+            if (!addr || (*addr & 3) || *addr > cs.shared_memory_size - 4 ||
+                std::ranges::contains(stores.begin(), stores.begin() + lane, *addr)) return false;
+            stores[lane] = *addr;
+        }
+        return true;
     }
 
     // An LDS write or atomic is one step of the wave: the lower subgroup of each wave runs it,
@@ -1947,6 +2111,7 @@ private:
             }
         }
         FindSubgroupBallots();
+        FindDisjointStores();
         for (const Region& region : regions) {
             if (!region.hoisted.empty()) {
                 HoistLaneReads(region);
@@ -2023,6 +2188,7 @@ private:
     WaveUniformity uniformity;      // the same in the whole workgroup
     WaveUniformity wave_uniformity; // the same in every lane of each wave
     const bool lds_needs_wave;
+    const HwComputeRuntimeInfo& cs;
     const bool force_fallback; // GCN_COMPILE_WAVE64_FALLBACK (tests)
     std::vector<Region> regions;
     std::unordered_set<const IR::Inst*> mask_values;
@@ -2060,7 +2226,7 @@ void PredicateWave64Pass(IR::Program& program, const RuntimeInfo& runtime_info,
         num_threads <= 32) {
         return;
     }
-    Pass{program, num_threads, profile.wave64_force_fallback}.Run();
+    Pass{program, runtime_info.hw.cs, num_threads, profile.wave64_force_fallback}.Run();
 }
 
 } // namespace Shader::Optimization

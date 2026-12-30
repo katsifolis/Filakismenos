@@ -32,6 +32,10 @@
 
 namespace ps4draw {
 
+// Optional Metal timeline, in CLOCK_UPTIME_RAW nanoseconds. Safe on completion threads.
+uint64_t TimelineNow();
+void TimelineEvent(const char* name, uint64_t start, uint64_t end, uint64_t detail = 0);
+
 struct DrawArgs {
     bool indexed = false;
     uint64_t index_base = 0;   // guest address of the index buffer (INDEX_BASE / DRAW_INDEX_2)
@@ -47,6 +51,13 @@ struct DrawArgs {
     uint64_t indirect_addr = 0;
     int base_vertex_ud = -1;
     int start_instance_ud = -1;
+    bool offsets_overwritten = false; // no later packet needs these writes in the CP register file
+    // otherwise, if set: Draw may still leave the arguments to the GPU and keep both offsets as they are
+    // at this draw; the ticket for ReadKeptOffsets (0: it did not)
+    uint64_t* kept_offsets = nullptr;
+    // The blocks of 16 context registers (bit n: 0xA000 + 16 n) written since Draw last cleared them there;
+    // nullptr: any may have been.
+    uint64_t* context_written = nullptr;
 };
 
 // Initializes Metal state on first use. Returns false if the backend is disabled
@@ -60,6 +71,12 @@ void SetRegDefaults(uint32_t* regs);
 // Returns false only for an indirect draw that cannot take its arguments from GPU memory
 // (nothing was encoded; the caller reads the arguments on the CPU and draws directly).
 bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args);
+// {baseVertex, startInstance} of the latest draw that kept its offsets (DrawArgs::kept_offsets), once
+// the GPU has got that far: waits for the work before that draw, not for all of it. CP thread.
+// (false: the GPU did not make the copy)
+bool ReadKeptOffsets(uint64_t ticket, uint32_t out[2]);
+// CP thread: a write of the CPU to [addr, addr + size) would overtake the GPU's read of such a draw's record.
+bool KeptRecordPending(uint64_t addr, uint64_t size);
 // The queues whose synchronization points order the CP's reads (ComputeBarrier, Dispatch): the
 // graphics ring and the compute (asc) rings.
 enum { kQueueGfx = 0, kQueueCompute = 1 };
@@ -77,7 +94,8 @@ void Dispatch(GuestContext* ctx, const uint32_t* regs, uint32_t dim_x, uint32_t 
 void AfterGpu(std::function<void()> fn);
 // The same for an action of GNM queue `queue` (kQueueGfx, kQueueCompute): it waits for that queue's
 // work, and actions of one queue run in their order. AfterGpu(fn) is a graphics-queue action.
-void AfterGpu(std::function<void()> fn, int queue);
+// [begin, end): the guest memory fn may write; none: 0, 0.
+void AfterGpu(std::function<void()> fn, int queue, uint64_t begin = 0, uint64_t end = UINT64_MAX);
 // AfterGpu for a label write of `value` to `addr` by `packet` ("EOP", "RELEASE_MEM", "EOS") of GNM
 // queue `queue`; with PS4_GNM_LABEL_TRACE=<that address> its latency is logged ([gnm-label]).
 void AfterGpuLabel(uint64_t addr, uint64_t value, const char* packet, int queue, std::function<void()> fn);
@@ -117,17 +135,28 @@ void WaitKernelCompiles();
 
 // True if GPU work was encoded since the last Flush(true).
 bool HasPendingWork();
+// PS4_GNM_CP_THREAD=1: the command processor runs on a thread of its own and a submit returns at once
+// (ps4_gnm_metal.mm), and nothing waits for the encoder at the end of a submit. As on the console, the
+// title must not reuse what the GPU reads (its command buffers included) before its end-of-pipe event or
+// label.
+bool CpThread();
+// Shows a display buffer as the CPU reads it from guest memory (detiled), without the renderer.
+void PresentFromGuestMemory(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
+                            uint32_t tiling_mode, uint32_t pixel_format);
+// CP thread: does this indirect record need a full drain? On Metal 4 the caller can
+// first wait for just the last submitted writer, leaving newer passes open.
+bool IndirectArgsNeedSync(uint64_t addr, bool indexed, bool wait_for_writer = false);
 
 // ---- Asynchronous compute (PS4_GNM_ASYNC_COMPUTE=1, Task 10.2.1): eligible compute-ring work runs
 // on a command queue of its own, beside graphics, as the ASC queues run beside the graphics ring on
-// GCN. On only on a backend that has the queue (Metal 3).
+// GCN. Requires a backend with a second queue (Metal 3 or Metal 4).
 bool AsyncComputeOn();
 // The CP found a memory WAIT_REG_MEM of `waiting_queue` met only by a label the other queue's GPU
 // work will write (or, unknown_producer, by nothing it can name: the "earlier work" fallback, a
 // timed-out wait): the waiting queue's later work runs after the other queue's work so far.
-// Graphics waiting on compute: the compute queue's work so far completes first (a CPU wait), so its
-// written memory and the caches over it are final. A compute ring waiting on graphics: the rest of
-// its submission runs on the main queue, behind graphics. Nothing with asynchronous compute off.
+// Graphics waits on compute via a GPU event. Compute stays on Main until the graphics producer
+// commits, then eligible jobs can wait for that generation on the second queue. An unknown
+// producer keeps compute on Main through submission. Nothing with asynchronous compute off.
 // other_ring: the compute ring (CP slot) whose pending label met a graphics wait (-1: unknown). The
 // graphics ring consuming a ring's results at once gains nothing from running it beside graphics,
 // and each such wait ends Main's open encoder: that ring's work runs on Main for a while
@@ -175,7 +204,10 @@ void DebugSetComputeHoldNs(uint64_t ns);
 // Test hook: committed seqs, compute encoders opened and compute barriers encoded, since Init.
 struct EncodeCounts {
     uint64_t committed = 0, compute_encoders = 0, compute_barriers = 0;
+    uint64_t indirect_sgprs = 0; // draws reading user SGPR offsets from the GPU argument record
+    uint64_t indirect_rechecks_saved = 0;
     uint64_t render_passes = 0, occlusion_splits = 0; // render passes begun; of them ended by a ZPASS_DONE
+    uint64_t depth_loads = 0; // render passes that load their depth, since the last statistics line
 };
 EncodeCounts GetEncodeCounts();
 

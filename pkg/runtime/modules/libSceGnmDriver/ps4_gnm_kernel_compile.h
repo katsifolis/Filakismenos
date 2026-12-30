@@ -76,8 +76,8 @@ private:
 class Compiler {
 public:
     // make_options: called once per compile (MTLCompileOptions objects are not shared between
-    // threads). The compiles run on a concurrent queue at user-interactive QoS: the frame waits
-    // for them.
+    // threads). Only dispatches block the frame and run at user-interactive QoS. Draws run
+    // at utility QoS and leave one slot free for dispatches when max_parallel > 1.
     Compiler(id<MTLDevice> dev, MTLCompileOptions* (*make_options)(), unsigned max_parallel);
     // Waits for the running compiles; queued ones finish as failed ("compile queue shut down")
     // without compiling (an exit, e.g. from a fatal-signal handler, must not sit through a burst).
@@ -114,16 +114,15 @@ private:
         Done on_done;
         Priority pri = kDispatch;
     };
-    void Run(Queued q);
+    void Run(Queued q, bool draw);
     void StartQueued(); // with mu_ held
     id<MTLDevice> dev_;
     MTLCompileOptions* (*make_options_)();
-    dispatch_queue_t queue_;
     mutable std::mutex mu_;
     std::unordered_map<uint64_t, std::shared_ptr<Job>> jobs_;
     std::deque<Queued> queued_[2]; // FIFO per priority; kDispatch first
     const unsigned max_parallel_;
-    unsigned running_ = 0;
+    unsigned running_ = 0, draws_running_ = 0;
     std::condition_variable idle_;
     std::atomic<uint64_t> started_[2] = {}, failed_[2] = {}, compile_us_[2] = {};
     std::atomic<uint64_t> in_flight_{0}, peak_{0};

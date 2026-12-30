@@ -30,6 +30,17 @@ static void Snapshots() {
     writes.Note(0x1000, 32, 3);
     Check(writes.Overlaps(0x1008, 4), "pending-write query still sees a reused entry");
     Check(!writes.OverlapsAfter(0x1020, 1, 0), "adjacent ranges do not overlap");
+
+    constexpr uint64_t bucket = 1ull << 20;
+    writes.Commit(3);
+    writes.Note(bucket - 1, bucket + 2, 4);
+    writes.Prune(3);
+    Check(writes.Overlaps(bucket - 1, 1) && writes.Overlaps(bucket + 32768, 1) &&
+          writes.Overlaps(2 * bucket, 1), "rebuilt masks cover both ends and the interior bucket");
+    Check(!writes.Overlaps(2 * bucket + 1, 1), "a shared page alone is not an overlap");
+    writes.Note(2 * bucket + 16384, 1, 5);
+    Check(writes.Overlaps(bucket + 1, bucket + 16384, &hit) && hit.epoch == 5,
+          "a query starting inside one write finds the newest write on its final page");
 }
 
 static void Queues() {
@@ -47,7 +58,7 @@ static void Queues() {
           "queues committed in reverse recording order preserve newest sequence");
 }
 
-static void Randomized() {
+static void Randomized(bool spread) {
     struct Write { uint64_t addr, size, epoch, seq; unsigned queue; };
     GnmPendingWrites writes[2] = {GnmPendingWrites(8), GnmPendingWrites(8)};
     std::vector<Write> scan;
@@ -57,7 +68,7 @@ static void Randomized() {
     for (unsigned step = 0; step < 30000; ++step) {
         const unsigned q = rng() % 2, op = rng() % 8;
         if (op < 4) {
-            const uint64_t addr = (rng() % 256) * (1ull << 20) + (rng() % 4) * 16;
+            const uint64_t addr = (rng() % 256) * (1ull << 20) + (rng() % (spread ? 65536 : 4)) * 16;
             const uint64_t size = step % 97 == 0 ? 80ull << 20 : 16 + rng() % 65536;
             writes[q].Note(addr, size, ++epoch);
             scan.push_back({addr, size, epoch, GnmPendingWrites::kOpen, q});
@@ -71,7 +82,7 @@ static void Randomized() {
                 return w.seq != GnmPendingWrites::kOpen && w.seq <= floor;
             }), scan.end());
         } else {
-            const uint64_t addr = (rng() % 256) * (1ull << 20) + rng() % 128;
+            const uint64_t addr = (rng() % 256) * (1ull << 20) + rng() % (spread ? 1ull << 20 : 128);
             const uint64_t size = step % 13 == 0 ? 96ull << 20 : 1 + rng() % 65536;
             const uint64_t snap = floor + rng() % (committed - floor + 1);
             bool expected = false;
@@ -110,7 +121,10 @@ int main(int argc, char** argv) {
     if (argc != 2) return 2;
     if (!std::strcmp(argv[1], "snapshots")) Snapshots();
     else if (!std::strcmp(argv[1], "queues")) Queues();
-    else if (!std::strcmp(argv[1], "randomized")) Randomized();
+    else if (!std::strcmp(argv[1], "randomized")) {
+        Randomized(false);
+        Randomized(true);
+    }
     else return 2;
     std::printf("PASS %s\n", argv[1]);
 }

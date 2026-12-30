@@ -70,3 +70,28 @@ measured, not an untested setting.
   off (`PS4_SPIN_SLEEP_NS=0`).
 - Measured on one title and one scene. Other games have not been tested.
 - The gain is CPU and energy, not frame rate: the scene was already at the 60 FPS cap.
+
+## The Last Guardian (CUSA03627), 2026-12-22
+
+This title waits in two more ways that the throttle did not see.
+
+- Several worker loops call `scePthreadYield` instead of `PAUSE`. A run of yields now counts in the
+  same streak and sleeps like a run of pauses (`shim_pthread_yield`, covered by the `yield` case of
+  `TestKernelThreads`). Its effect was not measured separately.
+- Two loops poll shared memory with neither. The optional patch
+  [CUSA03627-01.00.xml](../patches/CUSA03627-01.00.xml), "PAUSE in busy-wait loops", adds `PAUSE` to
+  the retry branch of the job workers and to the render kick loop. Generate with
+  `-patches patches/CUSA03627-01.00.xml -patch "PAUSE in busy-wait loops"`.
+
+The patch was switched on and off every 100 frames within one 720p session on an M4 MacBook Air
+without a frame rate cap. Medians per frame, for the whole process:
+
+| | windows | instructions | cycles | CPU energy | CPU time |
+|---|---:|---:|---:|---:|---:|
+| without the patch | 16 | 627 M | 319 M | 47.6 mJ | 153 ms |
+| patch, 20 µs sleep | 7 | 456 M | 275 M | 40.4 mJ | 133 ms |
+| patch, 50 µs sleep | 5 | 421 M | 254 M | 39.6 mJ | 123 ms |
+
+That is 27 % fewer instructions and 15 % less CPU energy per frame at the default sleep. The frame
+rate moved with heat between windows, so no FPS gain is claimed. The 720p test launcher sets
+`PS4_SPIN_SLEEP_NS=50000` for this title.

@@ -2,6 +2,7 @@
 #include "ps4_metal_screen.h"
 #include "ps4_vblank_clock.h"
 #include "ps4_kernel_sys.h"
+#include "ps4_core_placement.h"
 
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
@@ -58,6 +59,7 @@ typedef struct {
     uint64_t labelsGuest;
     uint64_t *labels;
     int32_t prevIndex; // buffer of the last completed flip, -1 = none
+    uint64_t capVblank; // vblank count when the last capped flip returned (PS4_FPS_CAP)
 } VideoOutHandle;
 
 static VideoOutHandle g_video_handles[MAX_VIDEO_HANDLES];
@@ -162,6 +164,7 @@ int32_t sceVideoOutOpen(int32_t userId, int32_t busType, int32_t index, const vo
     memset(vh->vblankQueues, 0, sizeof(vh->vblankQueues));
     if (vh->labels) memset(vh->labels, 0, MAX_FRAME_BUFFERS * sizeof(uint64_t));
     vh->prevIndex = -1;
+    vh->capVblank = 0;
     pthread_mutex_init(&vh->mutex, NULL);
     pthread_cond_init(&vh->vblankCond, NULL);
 
@@ -492,6 +495,41 @@ int32_t sceVideoOutGetBufferLabelAddress(GuestContext *ctx, int32_t handle, uint
     return labels ? MAX_FRAME_BUFFERS : (int32_t)ORBIS_VIDEO_OUT_ERROR_INVALID_VALUE;
 }
 
+static bool g_fps_cap;
+
+static void fps_cap_init(void) {
+    const char *s = getenv("PS4_FPS_CAP");
+    if (!s || !*s) return;
+    g_fps_cap = !strcmp(s, "30");
+    fprintf(stderr, g_fps_cap ? "[videoout] guest flips capped at %s FPS\n" : "[videoout] unknown PS4_FPS_CAP=%s (30); no cap\n", s);
+}
+
+// PS4_FPS_CAP=30 (unset: no cap): holds the guest thread that submitted a flip until its
+// next frame may start. The frame just submitted is already on its way to the display, and one that
+// took longer is not held. Woken by the real-time vblank thread: a timed sleep here would come late
+// (ps4_vblank_thread_realtime).
+static void fps_cap_wait(int32_t handle) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, fps_cap_init);
+    if (!g_fps_cap) {
+        ps4_core_placement_late_frame();
+        return;
+    }
+    pthread_mutex_lock(&g_video_table_mutex);
+    VideoOutHandle *vh = find_video_handle_locked(handle);
+    if (!vh) {
+        pthread_mutex_unlock(&g_video_table_mutex);
+        return;
+    }
+    pthread_mutex_lock(&vh->mutex);
+    pthread_mutex_unlock(&g_video_table_mutex);
+    const uint64_t due = vh->capVblank + 2;
+    if (vh->in_use && vh->vblankStatus.count >= due) ps4_core_placement_late_frame();
+    while (vh->in_use && vh->vblankStatus.count < due) pthread_cond_wait(&vh->vblankCond, &vh->mutex);
+    vh->capVblank = vh->vblankStatus.count;
+    pthread_mutex_unlock(&vh->mutex);
+}
+
 int32_t sceVideoOutSubmitFlip(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
     return ps4_videoout_submit_flip(ctx, handle, bufferIndex, flipMode, flipArg, 0);
 }
@@ -544,6 +582,8 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
     // No VideoOut lock is held while presenting: the completion may run on the GPU completion
     // thread at any time and takes the locks itself.
     int queued = 0;
+    if (ctx && pf && gpu_flip && guest_buf_vaddr == 0) // blank: behind the command buffers before it as well
+        queued = ps4_gnm_metal_present(ctx, 0, 0, 0, 0, 0, 0, lock_flip_label, complete_flip, pf);
     if (ctx && guest_buf_vaddr != 0) {
         int width = attr.width > 0 ? (int)attr.width : 1920;
         int height = attr.height > 0 ? (int)attr.height : 1080;
@@ -582,6 +622,7 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
         finish_flip(&now);
         free(pf);
     }
+    fps_cap_wait(handle);
     return 0;
 }
 

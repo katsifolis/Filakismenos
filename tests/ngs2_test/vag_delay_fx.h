@@ -356,6 +356,51 @@ std::vector<float> RenderMany(const Graph &g, uint32_t renders, uint32_t channel
     return out;
 }
 
+// ---- Module 0x1c ----
+
+// A custom submixer with this module, which is not modelled, still passes its bus on: in place, and from one buffer
+// to another.
+void TestModule1C() {
+    for (uint32_t dest = 0; dest < 2; ++dest) {
+        Graph g = CreateGraph(1);
+        auto *opt = At<OrbisNgs2CustomSubmixerRackOption>(kOption);
+        memset(opt, 0, sizeof(*opt));
+        opt->rackOption.size = sizeof(*opt);
+        opt->rackOption.maxVoices = 1;
+        opt->rackOption.maxPorts = 1;
+        opt->rackOption.maxMatrices = 1;
+        opt->numBuffers = 2;
+        opt->numModules = 1;
+        opt->maxInputs = 1;
+        opt->maxChannels = 2;
+        opt->modules[0].moduleId = ORBIS_NGS2_CUSTOM_MODULE_ID_1C;
+        opt->modules[0].destBufferId = opt->ports[0].sourceBufferId = dest;
+        SetBufferInfo(kRackBuf + 3 * 0x2000, 0x8000);
+        CHECK(Call(shim_sceNgs2RackCreate, g.system, ORBIS_NGS2_RACK_ID_CUSTOM_SUBMIXER, kOption, kInfo, kOut) == 0);
+        const OrbisNgs2Handle voice = VoiceOf(OutHandle(), 0);
+        // The parameters The Last Guardian sends.
+        struct {
+            OrbisNgs2VoiceParamHeader header;
+            uint32_t flags, count, reserved;
+            float values[7];
+        } module{{}, 0, 3, 0, {1.0f, 0.1f, 0.5f, 0.5f, 0.25f, 0.0f, 1.0f}};
+        static_assert(sizeof(module) == 48);
+        OrbisNgs2CustomSubmixerVoiceSetupParam setup{};
+        setup.numInputChannels = setup.numOutputChannels = 2;
+        Params p;
+        p.Add(ORBIS_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, setup);
+        p.Add(0x40001c00, module);
+        Patch(p, 0, g.mastering);
+        Event(p, ORBIS_NGS2_VOICE_EVENT_PLAY);
+        CHECK(p.Send(voice) == 0);
+        PlayConstant(g.voices[0], voice, 2, 4 * kGrain, 16384);
+        const std::vector<float> out = RenderMany(g, 2);
+        for (float x : out) CHECK(Near(x, 0.5f));
+        DestroyGraph(g);
+    }
+    printf("[+] module 0x1c: not modelled, its bus passes unchanged\n");
+}
+
 void TestDelay() {
     const OrbisNgs2CustomDelayTap two[2] = {{0.5f, 10.0f}, {0.25f, 25.0f}}; // 480 and 1200 frames
     {
@@ -539,9 +584,35 @@ void TestReverbRack() {
         CHECK(start == 0.0f); // the direct sound is not in it
         if (on) CHECK(tail > 0.05f && end < tail * 0.01f);
         else CHECK(tail == 0.0f && end == 0.0f);
+        if (on) {
+            // Parameters sent again while the tail sounds do not cut it off.
+            const auto send = [&] {
+                Params again;
+                CHECK(again.Add(ORBIS_NGS2_REVERB_VOICE_PARAM_I3DL2, reverb).Send(voice) == 0);
+            };
+            PlayConstant(g.voices[0], rack, 2, 1, 16384);
+            const std::vector<float> whole = RenderMany(g, 60, 8);
+            RenderMany(g, 400, 8);
+            PlayConstant(g.voices[0], rack, 2, 1, 16384);
+            std::vector<float> parts = RenderMany(g, 30, 8);
+            send();
+            const std::vector<float> rest = RenderMany(g, 30, 8);
+            parts.insert(parts.end(), rest.begin(), rest.end());
+            for (uint32_t i = 0; i < whole.size(); ++i) CHECK(std::fabs(whole[i] - parts[i]) < 1e-5f);
+            // Without a wet level the bus passes with its dry one, and the old tail does not come back later.
+            reverb.reverb.wet = 0.0f;
+            reverb.reverb.dry = 0.5f;
+            send();
+            PlayConstant(g.voices[0], rack, 2, 1, 16384);
+            for (float y : RenderMany(g, 1, 8)) start = std::max(start, std::fabs(y));
+            CHECK(Near(start, 0.25f));
+            reverb.reverb.wet = 1.0f;
+            send();
+            for (float y : RenderMany(g, 60, 8)) CHECK(y == 0.0f);
+        }
         DestroyGraph(g);
     }
-    printf("[+] reverb rack: a tail that dies away with its switch on, silent as before without\n");
+    printf("[+] reverb rack: a tail that dies away with its switch on, also when parameters change; silent without\n");
 }
 
 // ---- Titles' effects on submixers ----

@@ -263,6 +263,9 @@ void recomp_module_start(GuestContext *ctx, int32_t handle) {
     pthread_mutex_unlock(&g_sysmodule_mutex);
     for (size_t i = 0; i < count; i++) {
         if (inits[i] != 0) {
+            // A module's DT_INIT takes argc, argv and an optional function that it calls instead
+            // of module_start.
+            ctx->rdi = ctx->rsi = ctx->rdx = 0;
             recomp_call_guest(ctx, inits[i]);
         }
     }

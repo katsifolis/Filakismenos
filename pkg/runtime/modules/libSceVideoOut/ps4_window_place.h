@@ -10,8 +10,8 @@
 // PS4_WINDOW_PERCENT=1..100 (default 30): with PS4_WINDOW_SCREEN, the picture takes the largest size of its own
 // aspect inside this percent of the display's usable area (at least 320x180).
 // PS4_BACKGROUND_WINDOW (automated runs; the pad takes its scripts only): "visible" keeps the window at the normal
-// level in front without activating the app, to be watched; any other value (1) puts it at desktop level behind
-// everything.
+// level in front without activating the app, to be watched; "active" activates the app like a normal launch, for
+// measurements that must be scheduled like one; any other value (1) puts it at desktop level behind everything.
 #pragma once
 #include <math.h>
 #include <stdlib.h>
@@ -19,7 +19,7 @@
 
 enum { PS4_WSCREEN_UNSET = 0, PS4_WSCREEN_BUILTIN, PS4_WSCREEN_MAIN, PS4_WSCREEN_INDEX };
 enum { PS4_WCORNER_CENTER = 0, PS4_WCORNER_TL, PS4_WCORNER_TR, PS4_WCORNER_BL, PS4_WCORNER_BR };
-enum { PS4_BG_NONE = 0, PS4_BG_DESKTOP, PS4_BG_VISIBLE };
+enum { PS4_BG_NONE = 0, PS4_BG_DESKTOP, PS4_BG_VISIBLE, PS4_BG_ACTIVE };
 
 typedef struct {
     int screen; // PS4_WSCREEN_*
@@ -111,5 +111,6 @@ static inline Ps4WindowRect ps4_window_place(const Ps4WindowSpec *s, Ps4WindowRe
 
 static inline int ps4_background_mode(const char *env) {
     if (!env) return PS4_BG_NONE;
-    return strcmp(env, "visible") == 0 ? PS4_BG_VISIBLE : PS4_BG_DESKTOP;
+    if (strcmp(env, "visible") == 0) return PS4_BG_VISIBLE;
+    return strcmp(env, "active") == 0 ? PS4_BG_ACTIVE : PS4_BG_DESKTOP;
 }

@@ -1391,25 +1391,45 @@ void Translator::LogMissingOpcode(const GcnInst& inst) {
 }
 
 namespace {
+bool IsScalarLoadOrAddress(const GcnInst& inst) {
+    return inst.category == InstCategory::ScalarMemory || inst.opcode == Opcode::S_GETPC_B64 ||
+           inst.opcode == Opcode::S_ADD_U32 || inst.opcode == Opcode::S_ADDC_U32;
+}
+
 // A uniform "skip if no lane is left" branch into whole quad mode, as fragment shaders end an
 // alpha test:
 //     s_andn2_b64 s[n:n+1], s[n:n+1], vcc   ; SCC = (s[n:n+1] != 0)
 //     s_cbranch_scc0 end
-//     s_wqm_b64 exec, s[n:n+1]              ; first instruction of the fall-through block
+//     s_wqm_b64 exec, s[n:n+1]              ; in the fall-through block, scalar loads before it
 // On GCN no lane takes the branch while one lane is left, and the lanes that run on are all
 // lanes of the quads with a live lane: a killed lane next to a live one runs the block as a
 // helper (its loops, ballots and the derivatives of its neighbours included). The translation
 // branches per lane, so such a lane must fall through exactly when its quad has a bit set, not
 // when its own bit is set. Returns the S_WQM_B64 when the block ends this way.
 const GcnInst* WqmExecBranch(IR::Condition cond, std::span<const GcnInst> inst_list,
-                             const GcnInst* fall_through) {
-    if (cond != IR::Condition::Scc0 || !fall_through || inst_list.size() < 2) {
+                             std::span<const GcnInst> fall_through) {
+    if (cond != IR::Condition::Scc0 || inst_list.size() < 2) {
         return nullptr;
     }
-    const GcnInst& wqm = *fall_through;
+    // The compiler schedules scalar loads and their addresses between the branch and the
+    // S_WQM_B64. They do not depend on EXEC; the mask must still be the one that was tested.
+    const auto it = std::ranges::find_if_not(fall_through, IsScalarLoadOrAddress);
+    if (it == fall_through.end()) {
+        return nullptr;
+    }
+    const GcnInst& wqm = *it;
     if (wqm.opcode != Opcode::S_WQM_B64 || wqm.dst[0].field != OperandField::ExecLo ||
         wqm.src[0].field != OperandField::ScalarGPR) {
         return nullptr;
+    }
+    const u32 mask = wqm.src[0].code;
+    for (const GcnInst& inst : std::span{fall_through.begin(), it}) {
+        const u32 count =
+            inst.category == InstCategory::ScalarMemory ? inst.control.smrd.count : 2;
+        if (inst.dst[0].field == OperandField::ScalarGPR && inst.dst[0].code <= mask + 1 &&
+            inst.dst[0].code + count > mask) {
+            return nullptr;
+        }
     }
     // the instruction that set SCC from the mask, right before the branch
     const GcnInst& def = inst_list[inst_list.size() - 2];
@@ -1434,7 +1454,8 @@ const GcnInst* WqmExecBranch(IR::Condition cond, std::span<const GcnInst> inst_l
 } // namespace
 
 void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
-                           std::span<const GcnInst> inst_list, const GcnInst* fall_through) {
+                           std::span<const GcnInst> inst_list,
+                           std::span<const GcnInst> fall_through) {
     if (inst_list.empty()) {
         return;
     }
@@ -1466,7 +1487,10 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
     }
     if (const GcnInst* wqm = WqmExecBranch(cond, inst_list, fall_through)) {
         // taken (Scc0) by the lanes of the quads without a live lane
-        const IR::U1 runs_on{ir.InverseBallot(WholeQuadMask(GetSrc64(wqm->src[0])))};
+        const IR::U64 live{GetSrc64(wqm->src[0])};
+        const IR::U1 runs_on{info.hw_stage == HwStage::Fragment
+                                 ? ir.QuadAny(ir.InverseBallot(live)) // see S_WQM_B64
+                                 : ir.InverseBallot(WholeQuadMask(live))};
         block->branch_cond = ir.ConditionRef(ir.LogicalNot(runs_on));
     } else if (cond != IR::Condition::True && cond != IR::Condition::False &&
                cond != IR::Condition::Switch) {

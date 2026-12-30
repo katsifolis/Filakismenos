@@ -14,6 +14,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <stdatomic.h>
 #include <errno.h>
 
 #define MAX_GNM_OWNERS    256
@@ -1084,10 +1085,14 @@ static void *gnm_resolve_guest_or_host_ptr(GuestContext *ctx, uint64_t addr, siz
     return NULL;
 }
 
+// Whether a flip marker (0xabcdef10 to 0xabcdef13, private to this file and the command processor) was ever written.
+static _Atomic bool g_flip_markers;
+
 int32_t sceGnmPrepareFlip(uint32_t *dcb, void *label_addr, uint32_t value) {
     if (dcb != NULL) {
         memset(dcb, 0, 0x0f * sizeof(uint32_t));
         dcb[0] = 0xabcdef10u;
+        atomic_store_explicit(&g_flip_markers, true, memory_order_release);
         dcb[1] = (uint32_t)(uintptr_t)label_addr;
         dcb[2] = (uint32_t)((uintptr_t)label_addr >> 32);
         dcb[3] = value;
@@ -1099,6 +1104,7 @@ int32_t sceGnmPrepareFlipWithEopInterrupt(uint32_t *dcb, void *label_addr, uint3
     if (dcb != NULL) {
         memset(dcb, 0, 0x14 * sizeof(uint32_t));
         dcb[0] = 0xabcdef12u;
+        atomic_store_explicit(&g_flip_markers, true, memory_order_release);
         dcb[1] = (uint32_t)(uintptr_t)label_addr;
         dcb[2] = (uint32_t)((uintptr_t)label_addr >> 32);
         dcb[3] = value;
@@ -1112,6 +1118,7 @@ int32_t sceGnmPrepareFlipWithEopInterruptRequeued(uint32_t *dcb, void *label_add
     if (dcb != NULL) {
         memset(dcb, 0, 0x14 * sizeof(uint32_t));
         dcb[0] = 0xabcdef13u;
+        atomic_store_explicit(&g_flip_markers, true, memory_order_release);
         dcb[1] = (uint32_t)(uintptr_t)label_addr;
         dcb[2] = (uint32_t)((uintptr_t)label_addr >> 32);
         dcb[3] = value;
@@ -1126,8 +1133,16 @@ static bool PatchFlipRequest(GuestContext *ctx, uint32_t *cmdb, uint32_t size_in
     uint32_t size_dw = size_in_bytes >> 2;
     bool fire_eop = false;
 
-    // 1. Scan for HLE sceGnmPrepareFlip* sentinels (0xabcdef10..0xabcdef13)
-    for (uint32_t i = 0; i < size_dw; i++) {
+    // 1. Scan for HLE sceGnmPrepareFlip* sentinels (0xabcdef10..0xabcdef13). Only those functions write them, so a title
+    // that never called one has none, and the submitting thread need not read the whole buffer.
+    for (uint32_t i = atomic_load_explicit(&g_flip_markers, memory_order_acquire) ? 0 : size_dw; i < size_dw; i++) {
+        // 16 dwords at a time while there is none (the compiler makes vector compares of this)
+        while (size_dw - i > 16) {
+            uint32_t found = 0;
+            for (uint32_t k = 0; k < 16; k++) found |= cmdb[i + k] - 0xabcdef10u <= 3u;
+            if (found) break;
+            i += 16;
+        }
         uint32_t w = cmdb[i];
         if (w >= 0xabcdef10u && w <= 0xabcdef13u) {
             bool is_eop = (w == 0xabcdef12u || w == 0xabcdef13u);
@@ -1306,7 +1321,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx, uint32_t count,
     pthread_mutex_unlock(&g_gnm_mutex);
 
     if (fire_eop) {
-        ps4_gnm_signal_interrupt(PS4_GNM_EVENT_GFX_EOP);
+        ps4_gnm_metal_raise_after_submits(PS4_GNM_EVENT_GFX_EOP);
     }
 
     // Present frame & signal flip event via libSceVideoOut
@@ -1354,7 +1369,7 @@ int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t wo
         ps4_gnm_process_command_buffers(ctx, 1, &gpu_addr, &gpu_addr_size_in_bytes, NULL, NULL);
         pthread_mutex_unlock(&g_gnm_mutex);
         if (fire_eop) {
-            ps4_gnm_signal_interrupt(PS4_GNM_EVENT_GFX_EOP);
+            ps4_gnm_metal_raise_after_submits(PS4_GNM_EVENT_GFX_EOP);
         }
     }
 
@@ -2754,7 +2769,8 @@ void shim_sceGnmDrawIndirectMulti(GuestContext *ctx) {
 //    the next instruction overwrites it (a call, a load into RAX, XOR EAX / MOV AL, 1 in
 //    the toggle) or ignores it (a store, a LEA).
 //  * The host never waits for free ring space: sceGnmSubmitCommandBuffers (above) hands the
-//    command buffers to ps4_gnm_process_command_buffers inside the call, under g_gnm_mutex,
+//    command buffers to ps4_gnm_process_command_buffers inside the call, under g_gnm_mutex
+//    (which processes them or posts them to the command processor's thread),
 //    with no ring-capacity wait anywhere, so there is no wait such a mode could gate.
 // Both return SCE_OK, as shadPS4 does (its stubs only log).
 // ---------------------------------------------------------------------------------

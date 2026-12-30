@@ -327,6 +327,11 @@ std::string CheckRoundTrip(const gcn_shader* sh, const gcn_compile_desc& d, Fake
             gcn_shader_build_flatbuf(sh, d.user_data, FakeMem::Read, &mem, fa.data(), fa.size());
             gcn_shader_build_flatbuf(c, d.user_data, FakeMem::Read, &mem, fb.data(), fb.size());
             if (fa != fb) why = "flatbuf";
+            const gcn_shader* list[] = {c};
+            const bool hit = gcn_shader_find_compatible_flat(list, 1, d.user_data, fb.data(),
+                fb.size(), d.runtime, FakeMem::Read, &mem) == 0;
+            if (hit != gcn_shader_is_compatible(c, d.user_data, d.runtime, FakeMem::Read, &mem))
+                why = "flat specialization lookup";
         }
         if (why.empty()) {
             void* again = nullptr;
@@ -533,6 +538,21 @@ void SelfTest(const Options& opt, Result& res) {
         d.read_ctx = &mem;
         d.flags = flags;
         RunOne("selftest_vs_fetch_cbuf", d, mem, opt, res);
+        gcn_shader* sh = nullptr;
+        char err[256]{};
+        if (gcn_compile(&d, &sh, err, sizeof(err)) == GCN_OK) {
+            uint32_t v[4]{};
+            d.user_data[2] += 16; // point attribute zero at the second descriptor
+            if (!gcn_shader_fetch_vertex_attrib_sharp(sh, 0, d.user_data, FakeMem::Read, &mem, v) ||
+                std::memcmp(v, v1.data(), sizeof(v))) {
+                std::printf("[FAIL] vertex fetch ignored the draw's descriptor pointer\n");
+                res.failed++;
+            }
+        } else {
+            std::printf("[FAIL] vertex fetch compile: %s\n", err);
+            res.failed++;
+        }
+        gcn_shader_destroy(sh);
     }
 
     // ---- Pixel shader: interpolate param0, sample texture (T#/S# in user data), export mrt0.
@@ -583,8 +603,7 @@ void SelfTest(const Options& opt, Result& res) {
 
     // ---- Pixel shader: alpha kill into whole quad mode, as The Order: 1886 lights its pixels.
     // A killed lane whose quad has a live lane must run on (as GCN's WQM helper), so the branch
-    // over the block tests the quad's bits (mask 0x1111... in the MSL), and the EXEC ballot is
-    // split into helper and other lanes (gcn_msl.cpp KeepBallotsInPlace).
+    // over the block asks the running lanes of the quad (quad_any in the MSL).
     {
         FakeMem mem;
         const uint64_t ps_addr = 0x380000;
@@ -621,7 +640,49 @@ void SelfTest(const Options& opt, Result& res) {
         d.read_ctx = &mem;
         d.flags = flags;
         RunOne("selftest_ps_alpha_kill_wqm", d, mem, opt, res,
-               {"1229782938247303441ul", "simd_ballot(value && spvHelper)"});
+               {"quad_any("});
+    }
+
+    // ---- The same with a scalar load scheduled before the S_WQM_B64, as in most alpha tested
+    // surfaces of The Last Guardian: the branch itself has to ask the quad.
+    {
+        FakeMem mem;
+        const uint64_t ps_addr = 0x384000;
+        //   s_mov_b64 s[2:3], exec
+        //   v_cmp_gt_f32 vcc, 0.5, v0
+        //   s_and_b64 vcc, vcc, exec
+        //   s_andn2_b64 s[2:3], s[2:3], vcc
+        //   s_cbranch_scc0 end
+        //   s_getpc_b64 s[4:5]
+        //   s_wqm_b64 exec, s[2:3]
+        //   s_mov_b64 exec, s[2:3]
+        //   exp mrt0, v0, v0, v0, v0 done vm
+        // end:
+        //   s_endpgm
+        const auto ps = WithFooter({0xBE82047E, 0x7C0800F0, 0x87EA7E6A, 0x8A826A02, 0xBF840005,
+                                    0xBE841F00, 0xBEFE0A02, 0xBEFE0402, 0xF800180F, 0x00000000, 0xBF810000},
+                                   0x2468ACE013579BE0ULL);
+        mem.Add32(ps_addr, ps);
+        gcn_runtime_info rt{};
+        rt.hw_stage = GCN_HW_PS;
+        rt.sw_stage = GCN_SW_FRAGMENT;
+        rt.num_allocated_vgprs = 4;
+        rt.num_user_data = 0;
+        rt.fs.en_flags = 0x2;   // PERSP_CENTER_ENA
+        rt.fs.addr_flags = 0x2;
+        rt.fs.num_samples = 1;
+        rt.fs.color_buffers[0] = {10 /*8_8_8_8*/, 0 /*unorm*/, 0, 9 /*ABGR_32*/, 0, {4, 5, 6, 7}};
+        gcn_compile_desc d{};
+        d.hw_stage = GCN_HW_PS;
+        d.sw_stage = GCN_SW_FRAGMENT;
+        d.code_addr = ps_addr;
+        d.runtime = &rt;
+        d.profile = &prof;
+        d.read_guest = FakeMem::Read;
+        d.read_ctx = &mem;
+        d.flags = flags;
+        RunOne("selftest_ps_alpha_kill_wqm_later", d, mem, opt, res,
+               {"if (quad_any("});
     }
 
     // ---- Pixel shader whose T# slot holds a 2D image in one draw and a cube in another (The
@@ -690,7 +751,18 @@ void SelfTest(const Options& opt, Result& res) {
                 res.failed++;
             } else {
                 const auto fits = [&](const gcn_shader* s, const gcn_compile_desc& x) {
-                    return gcn_shader_is_compatible(s, x.user_data, x.runtime, FakeMem::Read, &mem);
+                    gcn_shader_info info{};
+                    gcn_shader_get_info(s, &info);
+                    std::vector<uint32_t> flat(info.flatbuf_size_dw);
+                    gcn_shader_build_flatbuf(s, x.user_data, FakeMem::Read, &mem, flat.data(), flat.size());
+                    const bool fit = gcn_shader_is_compatible(s, x.user_data, x.runtime, FakeMem::Read, &mem);
+                    const int hit = gcn_shader_find_compatible_flat(&s, 1, x.user_data, flat.data(),
+                        flat.size(), x.runtime, FakeMem::Read, &mem);
+                    if (hit != (fit ? 0 : -1)) {
+                        std::printf("[FAIL] pixel shader flat lookup disagrees with descriptor walk\n");
+                        res.failed++;
+                    }
+                    return fit;
                 };
                 // The SRT program's choice (flatbuf dword 16, after the 16 user data dwords):
                 // variant 0 is the 2D one (the lower key), 1 the cube; a T# of no variant's type

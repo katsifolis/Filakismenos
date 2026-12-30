@@ -4,7 +4,8 @@
 // entry of the firmware's module table; loading one loads its dependencies first and counts the
 // loads. A game module (/app0/sce_module) goes through sceKernelLoadStartModule, which finds the
 // recompiled PRX and runs its initializers. A system module normally gets a stand-in handle for
-// its HLE functions. Modules marked as requiring a firmware SPRX load only if it was AOT-linked.
+// its HLE functions; if its SPRX was AOT-linked (-system-module), it is started like a firmware
+// module. Modules marked as requiring a firmware SPRX load only if it was AOT-linked.
 //
 // Differences from shadPS4:
 // - unloadModule decrements the load counts (shadPS4 decrements a copy of the entry, so a module
@@ -147,7 +148,10 @@ static int32_t load_module_internal(GuestContext *ctx, size_t index, int32_t arg
     }
 
     int start_result = 0;
-    const bool firmware_prx = (m->flags & SYSMODULE_FLAG_FIRMWARE_PRX) != 0;
+    char sprx[0x100];
+    snprintf(sprx, sizeof(sprx), "%s.sprx", m->name);
+    const bool firmware_prx =
+        (m->flags & SYSMODULE_FLAG_FIRMWARE_PRX) != 0 || recomp_module_has_preloaded_inits(sprx);
     if (firmware_prx || (m->flags & SYSMODULE_FLAG_GAME)) {
         char path[0x120];
         if (firmware_prx) {

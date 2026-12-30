@@ -40,6 +40,9 @@ func IsSystemStubModule(name string) bool {
 type ModuleRef struct {
 	Path    string
 	Aliases []string
+	// System marks a PS4 system library given with -system-module: its code replaces the host
+	// shims, and it is started through its DT_INIT function.
+	System bool
 }
 
 // ReferencedModuleNames extracts .prx/.sprx paths stored as C strings in guest memory.
@@ -496,6 +499,22 @@ func MergeImages(dst, src *LoadedELF) error {
 		}
 	}
 	return nil
+}
+
+// PreferGuest makes the imports of these exports use the module's code instead of a host shim.
+func (l *LoadedELF) PreferGuest(exports []Symbol) {
+	if l.GuestFirst == nil {
+		l.GuestFirst = make(map[string]struct{}, len(exports))
+	}
+	for i := range exports {
+		l.GuestFirst[NIDPrefix(exports[i].Name)] = struct{}{}
+	}
+}
+
+// IsGuestFirst reports whether a linked system module supplies this symbol (see PreferGuest).
+func (l *LoadedELF) IsGuestFirst(name string) bool {
+	_, ok := l.GuestFirst[NIDPrefix(name)]
+	return ok
 }
 
 // ExportedFunctions returns named function symbols suitable for sceKernelDlsym.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <limits>
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
@@ -943,7 +944,7 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
 void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
     const IR::Value vec_f32 =
         ir.CompositeConstruct(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1]));
-    SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Float, vec_f32));
+    SetDst(inst.dst[0], ir.PackHalf2x16Rtz(vec_f32));
 }
 
 void Translator::V_ADD_F16(const GcnInst& inst) {
@@ -2209,14 +2210,24 @@ IR::F32 Translator::LegacyMul(const IR::F32& a, const IR::F32& b) {
 // [src_vgprno, src_vgprno + max_m0]. Same for dst regs we may write back to
 
 IR::U32 Translator::VMovRelSHelper(u32 src_vgprno, const IR::U32 m0) {
-    // Read from VGPR0 by default when src_vgprno + m0 > num_allocated_vgprs
-    IR::U32 src_val = ir.GetVectorReg<IR::U32>(IR::VectorReg::V0);
-    for (u32 i = src_vgprno; i < runtime_info.props.num_allocated_vgprs; i++) {
-        const IR::U1 cond = ir.IEqual(m0, ir.Imm32(i - src_vgprno));
-        src_val =
-            IR::U32{ir.Select(cond, ir.GetVectorReg<IR::U32>(IR::VectorReg::V0 + i), src_val)};
+    const u32 end = runtime_info.props.num_allocated_vgprs;
+    const IR::U32 fallback = ir.GetVectorReg<IR::U32>(IR::VectorReg::V0);
+    if (src_vgprno >= end) {
+        return fallback;
     }
-    return src_val;
+    // Share one index bit per level so a wide relative read has logarithmic select depth.
+    const u32 count = end - src_vgprno;
+    std::array<IR::U32, IR::NumVectorRegs> values;
+    for (u32 i = 0; i < count; ++i) {
+        values[i] = ir.GetVectorReg<IR::U32>(IR::VectorReg::V0 + (src_vgprno + i));
+    }
+    for (u32 bit = 1; bit < count; bit <<= 1) {
+        const IR::U1 high = ir.INotEqual(ir.BitwiseAnd(m0, ir.Imm32(bit)), ir.Imm32(0u));
+        for (u32 i = 0; i + bit < count; i += bit * 2) {
+            values[i] = IR::U32{ir.Select(high, values[i + bit], values[i])};
+        }
+    }
+    return IR::U32{ir.Select(ir.ILessThan(m0, ir.Imm32(count), false), values[0], fallback)};
 }
 
 void Translator::VMovRelDHelper(u32 dst_vgprno, const IR::U32 src_val, const IR::U32 m0) {

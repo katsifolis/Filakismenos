@@ -35,7 +35,11 @@ struct VertexAttribute {
     }
 
     constexpr AmdGpu::Buffer GetSharp(const Shader::Info& info) const {
-        auto buffer = info.ReadUdReg<AmdGpu::Buffer>(sgpr_base, dword_offset);
+        return GetSharp(info.user_data);
+    }
+
+    AmdGpu::Buffer GetSharp(std::span<const u32> user_data) const {
+        auto buffer = Info::ReadUdReg<AmdGpu::Buffer>(user_data, sgpr_base, dword_offset);
         buffer.base_address += inst_offset;
         if (data_format) {
             buffer.data_format = data_format;

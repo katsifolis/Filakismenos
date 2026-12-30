@@ -36,6 +36,7 @@
 #define ID_FACE 0x38        // game module /app0/sce_module/libSceFace.prx
 #define ID_HAND 0x93        // game module the game does not ship
 #define ID_TTS 0xf6         // firmware module without HLE
+#define ID_NGS2 0xb         // HLE module, or its AOT-linked SPRX: libSceNgs2, libSceAjm
 #define ID_NET 0x8000001cu  // preloaded
 #define ID_RTC 0x80000020u  // preloaded, kept by unload
 #define ID_DISCMAP 0xd7     // preloaded before SDK 2.00, never unloaded
@@ -158,6 +159,31 @@ static int test_game(void) {
     return 0;
 }
 
+static int g_ngs2_starts;
+static void ngs2_init(GuestContext *ctx) {
+    if (ctx->rdi == 0 && ctx->rsi == 0 && ctx->rdx == 0) g_ngs2_starts++;
+    guest_ret(ctx);
+}
+
+static int test_linked_system(void) {
+    // Without the library's SPRX the module is HLE.
+    CHECK(sceSysmoduleLoadModule(NULL, ID_NGS2, SDK_450) == OK && handle_of(ID_NGS2) >= 100);
+    CHECK(sceSysmoduleUnloadModule(ID_NGS2) == OK && sceSysmoduleIsLoaded(ID_NGS2) == NOT_LOADED);
+
+    // With it, the first load runs its DT_INIT once, without a replacement for module_start.
+    static const uint64_t inits[] = {0x7000};
+    GuestContext *ctx = new_ctx();
+    recomp_register_fn(0x7000, ngs2_init);
+    recomp_module_register("libSceNgs2.sprx", k_exports);
+    recomp_module_register_init("libSceNgs2.sprx", inits, 1);
+    ctx->rdi = ctx->rsi = ctx->rdx = 0x1234;
+    CHECK(sceSysmoduleLoadModule(ctx, ID_NGS2, SDK_450) == OK && g_ngs2_starts == 1);
+    CHECK(handle_of(ID_NGS2) > 0 && handle_of(ID_NGS2) < 100 && handle_of(ID_AJM) >= 100);
+    CHECK(sceSysmoduleLoadModule(ctx, ID_NGS2, SDK_450) == OK && g_ngs2_starts == 1);
+    printf("PASS linked-system\n");
+    return 0;
+}
+
 static int test_preload(void) {
     GuestContext *ctx = new_ctx();
     recomp_module_register("libc.prx", k_exports);
@@ -205,6 +231,7 @@ int main(int argc, char **argv) {
     if (strcmp(c, "ids") == 0) return test_ids();
     if (strcmp(c, "deps") == 0) return test_deps();
     if (strcmp(c, "game") == 0) return test_game();
+    if (strcmp(c, "linked-system") == 0) return test_linked_system();
     if (strcmp(c, "preload") == 0) return test_preload();
     if (strcmp(c, "hidden-names") == 0) return test_hidden_names();
     return 2;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Repeated CPU updates must reach GPU readers, including padded rows and truncated inputs.
 #import <Metal/Metal.h>
+#include "ps4_gnm_membudget.h"
 #include "ps4_gnm_resources.h"
 #include "ps4_hitch.h"
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <random>
 #include <vector>
 
 // Match the PS4 Pro mode used by the retail-game performance runs.
@@ -105,6 +108,67 @@ static void CheckRangeInvalidation(id<MTLDevice> device, id<MTLCommandQueue> que
     Check(cache.stats.invalidations == 3, "cleared textures must not remain indexed");
 }
 
+// The address index of the sampled textures against a search over all of them, while textures come and go.
+static void CheckRangeIndex(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    using namespace ps4gnm;
+    std::vector<uint8_t> memory(4 << 20);
+    TextureCache cache(device, queue, memory.data(), memory.size());
+    ImageDesc image;
+    image.valid = true;
+    image.tile_mode = TileMode::DisplayLinearAligned;
+    image.type = ImageType::Color2D;
+    image.mtl_texture_type = MTLTextureType2D;
+    image.dfmt = DataFormat::Format8_8_8_8;
+    image.nfmt = NumberFormat::Unorm;
+    image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
+    ps4_texcache_policy evict{};
+    evict.max_count = UINT64_MAX;
+    evict.press_ns = 6; // rounds
+    struct Live { uint64_t end, round; };
+    std::map<uint64_t, Live> live;
+    std::mt19937 rng(7);
+    auto overlaps = [&](uint64_t addr, uint64_t end) {
+        uint64_t n = 0;
+        for (const auto& [a, t] : live) n += a < end && t.end > addr;
+        return n;
+    };
+    uint64_t dropped = 0;
+    for (uint64_t round = 1; round <= 60; ++round) {
+        cache.SetUse(round, round);
+        for (unsigned i = rng() % 12; i; --i) {
+            image.width = image.height = image.pitch = 64u << (rng() % 3);
+            image.address = 65536 + rng() % 12000 * 256;
+            SurfaceLayout layout;
+            Check(ComputeSurfaceLayout(image.ToSurfaceDesc(), &layout), "index layout unavailable");
+            if (live.count(image.address)) continue;
+            Check(cache.GetTexture(image) != nil, "indexed texture missing");
+            live[image.address] = {image.address + layout.total_size, round};
+        }
+        if (round % 3 == 0) {
+            const uint64_t before = live.size();
+            for (auto it = live.begin(); it != live.end();)
+                it = round - it->second.round >= evict.press_ns ? live.erase(it) : std::next(it);
+            Check(cache.EvictSampled(evict, true, round, round).count == before - live.size(), "unexpected eviction");
+            dropped += before - live.size();
+        }
+        std::vector<TextureCache::WriteRange> writes;
+        uint64_t expected = 0;
+        for (unsigned i = 0; i < 20; ++i) {
+            const uint64_t addr = rng() % memory.size(), size = 1 + rng() % (i % 4 ? 4096 : 500000);
+            const uint64_t before = cache.stats.invalidations;
+            cache.InvalidateRange(addr, size);
+            Check(cache.stats.invalidations - before == overlaps(addr, addr + size), "range write missed a texture");
+            writes.push_back({addr, size, round});
+            if (i % 5 == 0) writes.push_back(writes.back()); // identical ranges count once
+            expected += overlaps(addr, addr + size);
+        }
+        const uint64_t before = cache.stats.invalidations;
+        cache.InvalidateWrites(writes);
+        Check(cache.stats.invalidations - before == expected, "retired writes missed a texture");
+    }
+    Check(dropped > 50 && live.size() > 10, "the index test must add and drop textures");
+}
+
 static void CheckSubmissionRefresh(id<MTLDevice> device, id<MTLCommandQueue> queue) {
     using namespace ps4gnm;
     std::vector<uint8_t> memory(1 << 20, 0);
@@ -117,10 +181,12 @@ static void CheckSubmissionRefresh(id<MTLDevice> device, id<MTLCommandQueue> que
     image.dfmt = DataFormat::Format8_8_8_8; image.nfmt = NumberFormat::Unorm;
     image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
     Check(cache.GetTexture(image), "sampled texture missing");
+    const uint64_t uploads = cache.stats.uploads;
     for (unsigned i = 0; i < 1100; ++i) {
         cache.InvalidateRange(0, memory.size(), false, ~0ull);
         Check(cache.GetTexture(image), "sampled texture missing after submission");
     }
+    Check(cache.stats.uploads == uploads, "unchanged texture was uploaded again");
     std::fill(memory.begin() + image.address, memory.end(), 0x7a);
     cache.InvalidateRange(0, memory.size(), false, ~0ull);
     id<MTLTexture> tex = cache.GetTexture(image);
@@ -147,6 +213,24 @@ static void CheckSubmissionRefresh(id<MTLDevice> device, id<MTLCommandQueue> que
         found = std::find(px.begin(), px.end(), 0x7b) != px.end();
     }
     Check(found, "a CPU write between the digest's samples was never found");
+
+    // A changed probe must be detected on the very next submission, without a page sweep.
+    for (unsigned width : {32u, 256u, 128u}) {
+        image.address = 458752;
+        image.width = image.height = image.pitch = width;
+        image.num_levels = width == 128 ? 3 : 1;
+        SurfaceLayout layout;
+        Check(ComputeSurfaceLayout(image.ToSurfaceDesc(), &layout), "missing sampled layout");
+        Check(cache.GetTexture(image), "missing texture for refresh");
+        const unsigned probes = image.num_levels == 1 ? 64 : 16;
+        for (unsigned k = 0; k < probes; ++k) {
+            const uint64_t offset = (k * (layout.total_size - 64) / (probes - 1)) & ~7ull;
+            memory[image.address + offset + k % 64] ^= 0x80;
+            cache.InvalidateRange(0, memory.size(), false, ~0ull);
+            const uint64_t before = cache.stats.uploads;
+            Check(cache.GetTexture(image) && cache.stats.uploads == before + 1, "missed sampled byte");
+        }
+    }
 }
 
 int main() {
@@ -210,6 +294,7 @@ int main() {
         }
         CheckMipsAndSlices(device, queue);
         CheckRangeInvalidation(device, queue);
+        CheckRangeIndex(device, queue);
         CheckSubmissionRefresh(device, queue);
         printf("sampled texture CPU updates reached GPU readers (%.3f ms uploading)\n", upload_ms);
     }

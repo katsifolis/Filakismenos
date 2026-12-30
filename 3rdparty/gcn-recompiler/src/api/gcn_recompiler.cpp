@@ -1235,6 +1235,7 @@ GCN_API bool gcn_shader_get_image(const gcn_shader* s, uint32_t index, gcn_image
     }
     o->table = im.table == NoImageTable ? UINT32_MAX : im.table;
     o->table_entry = im.table == NoImageTable ? UINT32_MAX : im.table_entry;
+    o->is_cube = im.is_cube;
     return true;
 }
 
@@ -1404,9 +1405,8 @@ GCN_API bool gcn_shader_fetch_vertex_attrib_sharp(const gcn_shader* s, uint32_t 
         return false;
     }
     GcnShim::GuestMemoryScope scope{read, ctx};
-    Info tmp = s->info;
-    tmp.user_data = std::span<const u32>(user_data, 16);
-    const auto sharp = s->spec.fetch_shader_data.attributes[index].GetSharp(tmp);
+    const auto sharp = s->spec.fetch_shader_data.attributes[index].GetSharp(
+        std::span<const u32>(user_data, NUM_USER_DATA_REGS));
     std::memcpy(out, &sharp, 16);
     return sharp.base_address != 0;
 }
@@ -1463,7 +1463,11 @@ bool SameSrt(const Info& a, const Info& b) {
 // permutation that fits the draw never compares equal (a new permutation per draw, up to the
 // renderer's cap, then skipped draws).
 bool SameResourceLayout(const Info& a, const Info& b) {
-    return a.sw_stage == b.sw_stage && a.buffers.size() == b.buffers.size() &&
+    // what BufferSpecialization::range answers has to be the same question in both
+    const auto same_range = [](const BufferResource& x, const BufferResource& y) {
+        return x.record_shift == y.record_shift && x.const_bytes == y.const_bytes;
+    };
+    return a.sw_stage == b.sw_stage && std::ranges::equal(a.buffers, b.buffers, same_range) &&
            a.images.size() == b.images.size() && a.fmasks.size() == b.fmasks.size() &&
            a.samplers.size() == b.samplers.size() && a.flattened_ud_buf.size() == b.flattened_ud_buf.size() &&
            SameSrt(a, b);
@@ -1509,6 +1513,8 @@ GCN_API bool gcn_shader_explain_mismatch(const gcn_shader* s, const uint32_t use
         } else if (have.inlined_fetch_hash != spec.inlined_fetch_hash) {
             put(fmt::format("inlined fetch shader code {:#x}/{:#x}", have.inlined_fetch_hash,
                             spec.inlined_fetch_hash));
+        } else if (s->info.needs_buffers_apart && !spec.buffers_apart) {
+            put("a written buffer overlaps one that is read");
         } else if (have.image_tables != spec.image_tables) {
             std::string m = "T# table entry buckets";
             for (size_t i = 0; i < std::max(have.image_tables.size(), spec.image_tables.size()); ++i) {
@@ -1525,11 +1531,13 @@ GCN_API bool gcn_shader_explain_mismatch(const gcn_shader* s, const uint32_t use
                 const auto& b = spec.buffers[i];
                 if (!(a == b)) {
                     put(fmt::format("buffer {}: stride {}/{} misalign {}/{} formatted {}/{} fmt {}/{} {}/{} "
-                                    "swizzle {}/{}",
+                                    "swizzle {}/{} record {}/{} constants {}/{}",
                                     i, u32(a.stride), u32(b.stride), u32(a.misalign), u32(b.misalign),
                                     u32(a.is_formatted), u32(b.is_formatted), u32(a.data_format),
                                     u32(b.data_format), u32(a.num_format), u32(b.num_format),
-                                    u32(a.swizzle_enable), u32(b.swizzle_enable)));
+                                    u32(a.swizzle_enable), u32(b.swizzle_enable),
+                                    u32(a.range.record_shift), u32(b.range.record_shift),
+                                    a.range.const_in_range, b.range.const_in_range));
                     return true;
                 }
             }
@@ -1682,31 +1690,40 @@ GCN_API int gcn_shader_find_compatible_flat(const gcn_shader* const* list, uint3
     const gcn_shader* base = list[0];
     try {
         GcnShim::GuestMemoryScope scope{read, ctx};
-        std::array<u32, 16> ud;
-        std::memcpy(ud.data(), user_data, 64);
         RuntimeInfo rt{};
         if (!ToRuntimeInfo(*runtime, rt, nullptr)) {
             return -1;
         }
-        Info tmp = base->info;
-        tmp.user_data = std::span<const u32>(ud);
-        tmp.flattened_ud_buf.assign(flatbuf, flatbuf + base->info.srt_info.flattened_bufsize_dw);
-        const StageSpecialization spec(tmp, rt, base->profile, Backend::Bindings{});
-        // The renderer passes the permutation the program used last first: it usually fits, and the
-        // others (with their own SRT programs to run) need no look then.
-        if (base->spec.IsCompatibleWithCapacity(spec)) {
-            return 0;
-        }
-        for (uint32_t k = 0; k < count; ++k) {
-            const gcn_shader* s = list[k];
-            if (!s) continue;
-            if (SameResourceLayout(s->info, base->info)) {
-                if (s->spec == spec) return (int)k;
-            } else if (gcn_shader_is_compatible(s, user_data, runtime, read, ctx)) {
-                return (int)k;
+        const auto find = [&](const StageSpecialization& spec) {
+            // The renderer passes the permutation the program used last first: it usually fits, and the
+            // others (with their own SRT programs to run) need no look then.
+            if (base->spec.IsCompatibleWithCapacity(spec)) {
+                return 0;
             }
+            for (uint32_t k = 0; k < count; ++k) {
+                const gcn_shader* s = list[k];
+                if (!s) continue;
+                if (SameResourceLayout(s->info, base->info)) {
+                    if (s->spec == spec) return (int)k;
+                } else if (gcn_shader_is_compatible(s, user_data, runtime, read, ctx)) {
+                    return (int)k;
+                }
+            }
+            return -1;
+        };
+        // Fetch shaders and tessellation read live SGPRs. Capacity checks also read Info directly.
+        const Info& info = base->info;
+        const FlatView view{{flatbuf, info.srt_info.flattened_bufsize_dw}, info.pgm_base};
+        const bool plain_vs = info.sw_stage == SwStage::Vertex && !info.has_fetch_shader &&
+                              !info.fetch_shader_inlined;
+        if (info.image_tables.empty() &&
+            (info.sw_stage == SwStage::Compute || info.sw_stage == SwStage::Fragment || plain_vs)) {
+            return find(StageSpecialization(info, rt, base->profile, Backend::Bindings{}, view));
         }
-        return -1;
+        Info tmp = info;
+        tmp.user_data = std::span<const u32>(user_data, NUM_USER_DATA_REGS);
+        tmp.flattened_ud_buf.assign(view.flattened_ud_buf.begin(), view.flattened_ud_buf.end());
+        return find(StageSpecialization(tmp, rt, base->profile, Backend::Bindings{}));
     } catch (...) {
         return -1;
     }
@@ -1762,6 +1779,7 @@ u64 SpecHash(const Shader::StageSpecialization& sp,
             HashMix(h, 1000 + binding);
             HashMix(h, b.stride);
             HashMix(h, (u64(b.is_formatted) << 1) | b.swizzle_enable);
+            HashMix(h, (u64(b.range.record_shift) << 1) | b.range.const_in_range);
             if (b.is_formatted) {
                 HashMix(h, (u64(b.data_format) << 8) | b.num_format);
                 HashMap(h, b.dst_select);
@@ -1783,7 +1801,8 @@ u64 SpecHash(const Shader::StageSpecialization& sp,
     }
     for (const auto& sa : sp.samplers)
     {
-        HashMix(h, (u64(sa.lod_bias) << 2) | (u64(sa.force_unnormalized) << 1) | sa.force_degamma);
+        HashMix(h, (u64(sa.disable_cube_wrap) << 18) | (u64(sa.lod_bias) << 2) | (u64(sa.force_unnormalized) << 1) |
+                       sa.force_degamma);
         if (sa.border.axes) {
             HashMix(h, sa.border.axes | (u64(sa.border.color[0]) << 32));
             HashMix(h, sa.border.color[1] | (u64(sa.border.color[2]) << 32));

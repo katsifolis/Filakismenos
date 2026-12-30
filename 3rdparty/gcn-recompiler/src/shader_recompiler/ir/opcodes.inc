@@ -476,6 +476,8 @@ OPCODE(CubeFaceMajorAxis,                                   F32,            F32,
 OPCODE(LaneId,                                              U32,                                                                                            )
 OPCODE(WarpId,                                              U32,                                                                                            )
 OPCODE(QuadBroadcast,                                       U32,            U32,            U32                                                             )
+// PS4Recomp: true when the value is true in any running lane of the quad (helper lanes included)
+OPCODE(QuadAny,                                             U1,             U1,                                                                             )
 OPCODE(Shuffle,                                             U32,            U32,            U32                                                             )
 OPCODE(ShuffleXor,                                          U32,            U32,            U32,                                                            )
 OPCODE(ReadFirstLane,                                       U32,            U32,            U1,                                                             )

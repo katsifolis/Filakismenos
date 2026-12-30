@@ -106,6 +106,13 @@ static IR::Value LoadBufferFormat(IR::IREmitter& ir, const IR::Value handle, con
     return swizzled;
 }
 
+// Format conversion of a store: float to a smaller float rounds toward zero.
+static IR::U32 Pack2x16ForStore(IR::IREmitter& ir, AmdGpu::NumberFormat num_format,
+                                const IR::Value& vector) {
+    return num_format == AmdGpu::NumberFormat::Float ? ir.PackHalf2x16Rtz(vector)
+                                                     : ir.Pack2x16(num_format, vector);
+}
+
 static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const IR::U32 address,
                               const IR::Value& value, const IR::BufferInstInfo info,
                               const FormatInfo& format_info) {
@@ -144,12 +151,13 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
     }
     case AmdGpu::DataFormat::Format16: {
         const auto packed =
-            ir.Pack2x16(format_info.num_format, ir.CompositeConstruct(real_value, ir.Imm32(0.f)));
+            Pack2x16ForStore(ir, format_info.num_format,
+                             ir.CompositeConstruct(real_value, ir.Imm32(0.f)));
         ir.StoreBufferU16(handle, address, ir.UConvert(16, packed), info);
         break;
     }
     case AmdGpu::DataFormat::Format16_16: {
-        const auto packed = ir.Pack2x16(format_info.num_format, real_value);
+        const auto packed = Pack2x16ForStore(ir, format_info.num_format, real_value);
         ir.StoreBufferU32(1, handle, address, packed, info);
         break;
     }
@@ -165,12 +173,12 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
     }
     case AmdGpu::DataFormat::Format16_16_16_16: {
         const auto packed = ir.CompositeConstruct(
-            ir.Pack2x16(format_info.num_format,
-                        ir.CompositeConstruct(ir.CompositeExtract(real_value, 0),
-                                              ir.CompositeExtract(real_value, 1))),
-            ir.Pack2x16(format_info.num_format,
-                        ir.CompositeConstruct(ir.CompositeExtract(real_value, 2),
-                                              ir.CompositeExtract(real_value, 3))));
+            Pack2x16ForStore(ir, format_info.num_format,
+                             ir.CompositeConstruct(ir.CompositeExtract(real_value, 0),
+                                                   ir.CompositeExtract(real_value, 1))),
+            Pack2x16ForStore(ir, format_info.num_format,
+                             ir.CompositeConstruct(ir.CompositeExtract(real_value, 2),
+                                                   ir.CompositeExtract(real_value, 3))));
         ir.StoreBufferU32(2, handle, address, packed, info);
         break;
     }

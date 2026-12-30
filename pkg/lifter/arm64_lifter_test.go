@@ -65,7 +65,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "mov byte ptr [r13 + 0x411d], 0 (large disp store without clobbering w17)",
 			bytes:    []byte{0x41, 0xc6, 0x85, 0x1d, 0x41, 0x00, 0x00, 0x00}, // mov byte ptr [r13+0x411d], 0
 			pc:       0x1000,
-			expected: []string{"mov w17, #0x0", "mov x16, x13", "movz x7, #0x411d", "add x16, x16, x7", "strb w17, [x28, x16]"},
+			expected: []string{"movz x7, #0x411d", "add x16, x13, x7", "strb wzr, [x28, x16]"},
 		},
 		{
 			name:     "movsx rcx, word ptr [rdi]",
@@ -216,7 +216,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vpshufd xmm0, xmm4, 0xee",
 			bytes:    []byte{0xc5, 0xf9, 0x70, 0xc4, 0xee}, // vpshufd xmm0, xmm4, 0xee
 			pc:       0x1000,
-			expected: []string{"tbl v0.16b, {v4.16b}, v29.16b", "movi v16.16b, #0"},
+			expected: []string{"zip2 v0.2d, v4.2d, v4.2d"},
 		},
 		{
 			name:     "vpcmpeqd x7, x7, x7",
@@ -240,7 +240,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vcvttsd2si rax, xmm0",
 			bytes:    []byte{0xc4, 0xe1, 0xfb, 0x2c, 0xc0}, // vcvttsd2si rax, xmm0
 			pc:       0x1000,
-			expected: []string{"fcvtzs x19, d0"},
+			expected: []string{"facgt d31, d30, d0", "fcvtzs x19, d31"},
 		},
 		{
 			name:     "vbroadcastf128 ymm0, [rip + 0x10]",
@@ -288,13 +288,13 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vpermilps ymm0, ymm1, 0x1b",
 			bytes:    []byte{0xc4, 0xe3, 0x7d, 0x04, 0xc1, 0x1b},
 			pc:       0x1000,
-			expected: []string{"mov v18.s[0], v1.s[3]", "mov v18.s[1], v1.s[2]", "mov v18.s[2], v1.s[1]", "mov v18.s[3], v1.s[0]", "mov v0.16b, v18.16b"},
+			expected: []string{"rev64 v0.4s, v1.4s", "ext v0.16b, v0.16b, v0.16b, #8", "rev64 v16.4s, v17.4s", "ext v16.16b, v16.16b, v16.16b, #8"},
 		},
 		{
 			name:     "vpermilpd ymm0, ymm1, 0x01",
 			bytes:    []byte{0xc4, 0xe3, 0x7d, 0x05, 0xc1, 0x01},
 			pc:       0x1000,
-			expected: []string{"mov v18.d[0], v1.d[1]", "mov v18.d[1], v1.d[0]", "mov v0.16b, v18.16b"},
+			expected: []string{"ext v0.16b, v1.16b, v1.16b, #8", "zip1 v16.2d, v17.2d, v17.2d"},
 		},
 		{
 			name:     "cpuid",
@@ -522,7 +522,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vrcpps ymm0, ymm1",
 			bytes:    []byte{0xc4, 0xe1, 0x7c, 0x53, 0xc1}, // vrcpps ymm0, ymm1
 			pc:       0x1000,
-			expected: []string{"frecpe v27.4s, v24.4s", "frecps v26.4s, v24.4s, v27.4s", "and v0.16b, v27.16b, v25.16b", "and v16.16b, v27.16b, v25.16b"},
+			expected: []string{"frecpe v27.4s, v24.4s", "frecps v26.4s, v24.4s, v27.4s", "bic v0.16b, v27.16b, v25.16b", "bic v16.16b, v27.16b, v25.16b"},
 		},
 		{
 			name:     "vmovlpd [rax], xmm0",
@@ -564,7 +564,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vcvttpd2dq xmm0, ymm1",
 			bytes:    []byte{0xc5, 0xfd, 0xe6, 0xc1}, // vcvttpd2dq xmm0, ymm1
 			pc:       0x1000,
-			expected: []string{"mov d29, v1.d[0]", "fcvtzs x3, d29", "mov v28.s[3], w3", "mov v0.16b, v28.16b", "movi v16.16b, #0"},
+			expected: []string{"mov d29, v1.d[0]", "fcvtzs w3, d31", "mov v28.s[3], w3", "mov v0.16b, v28.16b", "movi v16.16b, #0"},
 		},
 		{
 			name:     "cmpxchg16b [rax]",
@@ -881,7 +881,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			pc:    0x1000,
 			expected: []string{
 				"cset w16, cs",
-				"sub x17, x17, #16",
+				"sub x17, x25, #16",
 				"strb w16, [x28, x17]",
 			},
 		},

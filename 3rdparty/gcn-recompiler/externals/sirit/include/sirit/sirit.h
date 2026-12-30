@@ -377,6 +377,9 @@ public:
         return OpAccessChain(result_type, base, std::span<const Id>({indexes...}));
     }
 
+    /// PS4Recomp: create a pointer to an element of the array `base` points into.
+    Id OpPtrAccessChain(Id result_type, Id base, Id element);
+
     /// Extract a single, dynamically selected, component of a vector.
     Id OpVectorExtractDynamic(Id result_type, Id vector, Id index);
 
@@ -1336,6 +1339,8 @@ public:
     Id OpGroupNonUniformBallotBitCount(Id result_type, Id scope, spv::GroupOperation group_op, Id value);
 
     /// Result is the Value of the invocation within the quad with a quad index equal to Index.
+    Id OpGroupNonUniformQuadAnyKHR(Id result_type, Id predicate);
+
     Id OpGroupNonUniformQuadBroadcast(Id result_type, Id scope, Id value, Id index);
 
     // Atomic

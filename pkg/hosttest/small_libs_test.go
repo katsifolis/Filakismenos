@@ -112,6 +112,7 @@ func TestSysmodule(t *testing.T) {
 		"ids",
 		"deps",
 		"game",
+		"linked-system",
 		"preload",
 		"hidden-names",
 	})

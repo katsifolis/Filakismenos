@@ -22,6 +22,12 @@ Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index) {
     return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, index);
 }
 
+Id EmitQuadAny(EmitContext& ctx, Id value) {
+    ctx.AddExtension("SPV_KHR_quad_control");
+    ctx.AddCapability(spv::Capability::QuadControlKHR);
+    return ctx.OpGroupNonUniformQuadAnyKHR(ctx.U1[1], value);
+}
+
 // PS4Recomp: the value of the first invocation in EXEC (of invocation 0 when EXEC has none, as
 // GCN reads lane 0 then). Plain broadcast of the first executing invocation when every executing
 // invocation is in EXEC.

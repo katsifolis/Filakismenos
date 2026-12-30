@@ -11,7 +11,8 @@
 // many times and keeps what it derives from them, so those two change with a restart; the others
 // change at once. Environment variables override the stored values: PS4_LANG, PS4_PRO=0|1 (or
 // PS4_NEO_MODE), PS4_UPSCALE=off|metalfx, MTL_HUD_ENABLED=0|1, PS4_VIBRATION=0|1; PS4_NO_DIALOGS=1 never
-// shows the dialog.
+// shows the dialog. MTL_HUD_ENABLED=1 shows the system's Metal Performance HUD in place of the FPS
+// counter; the dialog then has the option on, but not changeable.
 //
 // The dialog is in the macOS user language; it offers the languages the game's data has.
 //
@@ -382,9 +383,10 @@ int ps4_host_setting_metal(void) {
     return g_metal;
 }
 
+// The presenter's own FPS counter: with MTL_HUD_ENABLED set, the system HUD is there instead, or none (0).
 int ps4_host_setting_hud(void) {
     ps4_host_settings_init();
-    return atomic_load(&g_hud);
+    return !g_locked.hud && atomic_load(&g_hud);
 }
 
 int ps4_host_setting_vibration(void) {

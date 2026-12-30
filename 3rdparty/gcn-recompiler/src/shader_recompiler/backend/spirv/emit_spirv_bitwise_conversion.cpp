@@ -3,6 +3,7 @@
 
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/ir/microinstruction.h"
 
 namespace Shader::Backend::SPIRV {
 
@@ -130,8 +131,21 @@ Id EmitUnpackSint2x16(EmitContext& ctx, Id value) {
     return ctx.OpBitcast(ctx.F32[2], unpacked);
 }
 
-Id EmitPackHalf2x16(EmitContext& ctx, Id value) {
-    return ctx.OpPackHalf2x16(ctx.U32[1], value);
+Id EmitPackHalf2x16(EmitContext& ctx, IR::Inst* inst, Id value) {
+    const Id packed{ctx.OpPackHalf2x16(ctx.U32[1], value)};
+    if (!inst->Flags<bool>()) {
+        return packed;
+    }
+    // The host may round to nearest: step each half that grew back by one toward zero
+    // (this also turns a finite value that became infinity into 65504).
+    const Id unpacked{ctx.OpUnpackHalf2x16(ctx.F32[2], packed)};
+    const Id grew{ctx.OpFOrdGreaterThan(ctx.U1[2], ctx.OpFAbs(ctx.F32[2], unpacked),
+                                        ctx.OpFAbs(ctx.F32[2], value))};
+    const Id step{ctx.OpSelect(ctx.U32[2], grew, ctx.ConstU32(1U, 0x10000U),
+                               ctx.ConstU32(0U, 0U))};
+    return ctx.OpISub(ctx.U32[1], packed,
+                      ctx.OpIAdd(ctx.U32[1], ctx.OpCompositeExtract(ctx.U32[1], step, 0U),
+                                 ctx.OpCompositeExtract(ctx.U32[1], step, 1U)));
 }
 
 Id EmitUnpackHalf2x16(EmitContext& ctx, Id value) {

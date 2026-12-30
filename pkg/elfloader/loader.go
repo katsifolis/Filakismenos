@@ -106,6 +106,9 @@ type LoadedELF struct {
 	// ImportLibs maps the 16-bit SCE library ID (DT_SCE_IMPORT_LIB LID)
 	// onto the plaintext library name in the SCE string table.
 	ImportLibs map[uint16]string
+	// GuestFirst holds the NIDs exported by linked system modules (ModuleRef.System). Their
+	// recompiled code is used even when a host shim of the same name exists.
+	GuestFirst map[string]struct{}
 	ExecRanges []AddrRange
 	DynlibData []byte
 

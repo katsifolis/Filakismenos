@@ -101,7 +101,7 @@ func (l *Arm64Lifter) liftFpCmp(inst disasm.Instruction, nextPC uint64, isDouble
 // liftCvtsi2fp handles CVTSI2SS, CVTSI2SD, VCVTSI2SS, and VCVTSI2SD.
 func (l *Arm64Lifter) liftCvtsi2fp(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
-	_, _, _, dLowV, dHighV, dLowS, dLowD, okD := getVectorDesc(dstReg)
+	_, _, _, _, _, _, _, okD := getVectorDesc(dstReg)
 	if !okDst || !okD {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported cvtsi2fp dst")...)
 		return lines, nil
@@ -110,33 +110,23 @@ func (l *Arm64Lifter) liftCvtsi2fp(inst disasm.Instruction, nextPC uint64, lines
 	isDouble := (inst.Inst.Op == x86asm.CVTSI2SD || inst.Inst.Op == x86asm.VCVTSI2SD)
 	isAvx := (inst.Inst.Op == x86asm.VCVTSI2SS || inst.Inst.Op == x86asm.VCVTSI2SD)
 
-	var s1LowV string
-	var src2 x86asm.Arg
+	// Legacy SSE: only the low element changes.
+	src1Reg, src2 := dstReg, inst.Inst.Args[1]
 	if isAvx {
-		if src1Reg, okS1 := inst.Inst.Args[1].(x86asm.Reg); okS1 {
-			if _, _, _, sLowV, _, _, _, okDesc := getVectorDesc(src1Reg); okDesc {
-				s1LowV = sLowV
-			}
-		}
+		src1Reg, _ = inst.Inst.Args[1].(x86asm.Reg)
 		src2 = inst.Inst.Args[2]
-	} else {
-		src2 = inst.Inst.Args[1]
+	}
+	res, resD, finish := scalarResult(inst, dstReg, src1Reg, isDouble, isAvx)
+	if isDouble {
+		res = resD
 	}
 
 	if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
 		if descSrc, okDesc := arm64RegMap[srcReg]; okDesc {
-			if isDouble {
-				if descSrc.Size == 4 {
-					lines = append(lines, fmt.Sprintf("    scvtf d30, %s", descSrc.W))
-				} else {
-					lines = append(lines, fmt.Sprintf("    scvtf d30, %s", descSrc.X))
-				}
+			if descSrc.Size == 4 {
+				lines = append(lines, fmt.Sprintf("    scvtf %s, %s", res, descSrc.W))
 			} else {
-				if descSrc.Size == 4 {
-					lines = append(lines, fmt.Sprintf("    scvtf s30, %s", descSrc.W))
-				} else {
-					lines = append(lines, fmt.Sprintf("    scvtf s30, %s", descSrc.X))
-				}
+				lines = append(lines, fmt.Sprintf("    scvtf %s, %s", res, descSrc.X))
 			}
 		} else {
 			lines = append(lines, l.emitUnsupported(inst, "unsupported cvtsi2fp src reg")...)
@@ -149,93 +139,44 @@ func (l *Arm64Lifter) liftCvtsi2fp(inst disasm.Instruction, nextPC uint64, lines
 		if inst.Inst.MemBytes == 8 {
 			ireg = "x17"
 		}
-		lines = append(lines, fmt.Sprintf("    ldr %s, [x28, x16]", ireg))
-		if isDouble {
-			lines = append(lines, fmt.Sprintf("    scvtf d30, %s", ireg))
-		} else {
-			lines = append(lines, fmt.Sprintf("    scvtf s30, %s", ireg))
-		}
+		lines = append(lines, fmt.Sprintf("    ldr %s, [x28, x16]", ireg), fmt.Sprintf("    scvtf %s, %s", res, ireg))
 	} else {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported cvtsi2fp src")...)
 		return lines, nil
 	}
-
-	if isAvx {
-		if s1LowV != "" && dLowV != s1LowV {
-			lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-		}
-		if isDouble {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-		}
-		lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-	} else {
-		// Legacy SSE: only the low element changes.
-		_, _ = dLowS, dLowD
-		if isDouble {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-		}
-	}
-	return lines, nil
+	return append(lines, finish...), nil
 }
 
 // fpToIntX86 converts the float/double in register src (s<n>/d<n>) to a signed integer in dst
 // (w/x register) with x86 semantics: CVTT* truncate, the others round by the current mode
 // (FPCR, kept in sync with MXCSR.RC by LDMXCSR); NaN and out-of-range values give the integer
-// indefinite value (0x80000000 / 0x8000000000000000) where ARM FCVTZS would saturate or give 0.
-// The fix-ups do not touch NZCV (x86 conversions preserve the flags). Scratch: x1, x2, v31.
+// indefinite value (0x80000000 / 0x8000000000000000) where ARM FCVTZS would saturate or give 0:
+// a source that is not below 2^31 / 2^63 in magnitude (FACGT is false for NaN) is replaced by
+// -2^31 / -2^63, which converts to that value. (A double between -2^31 - 1 and -2^31 is in range
+// for an int32 and truncates to -2^31 as well.)
+// NZCV is not touched (x86 conversions preserve the flags). Scratch: x1, v29-v31.
 func fpToIntX86(dst, src string, trunc bool) []string {
 	var out []string
-	is64 := dst[0] == 'x'
-	isDouble := src[0] == 'd'
+	t, mask := src[0], "31" // element size; the register that gets the mask and the operand
 	if !trunc {
-		out = append(out, fmt.Sprintf("    frintx %c31, %s", src[0], src))
-		src = fmt.Sprintf("%c31", src[0])
+		out = append(out, fmt.Sprintf("    frintx %c31, %s", t, src))
+		src, mask = fmt.Sprintf("%c31", t), "29" // src may have been v29: it is read already
 	}
-	w := "w" + dst[1:]
-	// Ordered mask (all ones unless NaN) in x2.
-	mask := func() {
-		out = append(out, fmt.Sprintf("    fcmeq %c30, %s, %s", src[0], src, src))
-		if isDouble {
-			out = append(out, "    fmov x2, d30")
-		} else {
-			out = append(out, "    fmov w2, s30", "    sxtw x2, w2")
-		}
+	is64 := dst[0] == 'x'
+	switch {
+	case t == 's' && !is64:
+		out = append(out, "    movi v30.2s, #0xcf, lsl #24") // -2^31
+	case t == 's':
+		out = append(out, "    movi v30.2s, #0xdf, lsl #24") // -2^63
+	case !is64:
+		out = append(out, "    mov x1, #0xc1e0000000000000", "    fmov d30, x1") // -2^31
+	default:
+		out = append(out, "    mov x1, #0xc3e0000000000000", "    fmov d30, x1") // -2^63
 	}
-	if is64 || !isDouble {
-		// Only the positive saturation needs fixing (negative saturation is the indefinite
-		// value): MAX + 1 wraps to MIN. MAX is not representable in the source type here.
-		out = append(out, fmt.Sprintf("    fcvtzs %s, %s", dst, src))
-		mask()
-		if is64 {
-			out = append(out, fmt.Sprintf("    eor x1, %s, #0x7fffffffffffffff", dst), "    clz x1, x1",
-				fmt.Sprintf("    add %s, %s, x1, lsr #6", dst, dst),
-				"    mvn x2, x2", "    and x2, x2, #0x8000000000000000", fmt.Sprintf("    orr %s, %s, x2", dst, dst))
-		} else {
-			out = append(out, fmt.Sprintf("    eor w1, %s, #0x7fffffff", dst), "    clz w1, w1",
-				fmt.Sprintf("    add %s, %s, w1, lsr #5", dst, dst),
-				"    mvn w2, w2", "    and w2, w2, #0x80000000", fmt.Sprintf("    orr %s, %s, w2", dst, dst))
-		}
-		return out
-	}
-	// double -> int32: convert to 64 bits and check that the value fits.
-	x := "x" + dst[1:]
-	out = append(out, fmt.Sprintf("    fcvtzs %s, %s", x, src))
-	mask()
-	out = append(out,
-		fmt.Sprintf("    sxtw x1, %s", w),
-		fmt.Sprintf("    eor x1, x1, %s", x), // 0 iff it fits
-		"    clz x1, x1",
-		"    lsr x1, x1, #6",
-		"    sub x1, x1, #1", // 0 iff it fits, else all ones
-		"    orn x1, x1, x2", // ... or NaN
-		fmt.Sprintf("    bic %s, %s, w1", w, w),
-		"    and w1, w1, #0x80000000",
-		fmt.Sprintf("    orr %s, %s, w1", w, w))
-	return out
+	return append(out,
+		fmt.Sprintf("    facgt %c%s, %c30, %s", t, mask, t, src),
+		fmt.Sprintf("    bsl v%s.8b, v%s.8b, v30.8b", mask, src[1:]),
+		fmt.Sprintf("    fcvtzs %s, %c%s", dst, t, mask))
 }
 
 // liftCvtfp2si handles CVTSS2SI, CVTSD2SI, CVTTSS2SI, CVTTSD2SI, VCVTSS2SI, VCVTSD2SI, VCVTTSS2SI, VCVTTSD2SI.
@@ -280,7 +221,7 @@ func (l *Arm64Lifter) liftCvtfp2si(inst disasm.Instruction, nextPC uint64, lines
 // liftFpConvert handles CVTSS2SD, CVTSD2SS, VCVTSS2SD, and VCVTSD2SS.
 func (l *Arm64Lifter) liftFpConvert(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
-	_, _, _, dLowV, dHighV, dLowS, dLowD, okD := getVectorDesc(dstReg)
+	_, _, _, _, _, _, _, okD := getVectorDesc(dstReg)
 	if !okDst || !okD {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported fp convert dst")...)
 		return lines, nil
@@ -289,63 +230,18 @@ func (l *Arm64Lifter) liftFpConvert(inst disasm.Instruction, nextPC uint64, line
 	isSS2SD := (inst.Inst.Op == x86asm.CVTSS2SD || inst.Inst.Op == x86asm.VCVTSS2SD)
 	isAvx := (inst.Inst.Op == x86asm.VCVTSS2SD || inst.Inst.Op == x86asm.VCVTSD2SS)
 
-	var s1LowV string
-	var src2 x86asm.Arg
+	// Legacy SSE: only the low element changes.
+	src1Reg, src2 := dstReg, inst.Inst.Args[1]
 	if isAvx {
-		if src1Reg, okS1 := inst.Inst.Args[1].(x86asm.Reg); okS1 {
-			if _, _, _, sLowV, _, _, _, okDesc := getVectorDesc(src1Reg); okDesc {
-				s1LowV = sLowV
-			}
-		}
+		src1Reg, _ = inst.Inst.Args[1].(x86asm.Reg)
 		src2 = inst.Inst.Args[2]
-	} else {
-		src2 = inst.Inst.Args[1]
 	}
+	resS, resD, finish := scalarResult(inst, dstReg, src1Reg, isSS2SD, isAvx)
 
-	if !isAvx {
-		// Legacy SSE: convert into v30 and insert the low element; the rest is kept.
-		_, _ = dLowS, dLowD
-		cvt := ""
-		if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
-			if _, _, _, _, _, sLowS, sLowD, okXS := getVectorDesc(srcReg); okXS {
-				if isSS2SD {
-					cvt = fmt.Sprintf("    fcvt d30, %s", sLowS)
-				} else {
-					cvt = fmt.Sprintf("    fcvt s30, %s", sLowD)
-				}
-			}
-		} else if mem, okMem := src2.(x86asm.Mem); okMem {
-			lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
-			if isSS2SD {
-				lines = append(lines, "    ldr s31, [x28, x16]")
-				cvt = "    fcvt d30, s31"
-			} else {
-				lines = append(lines, "    ldr d31, [x28, x16]")
-				cvt = "    fcvt s30, d31"
-			}
-		}
-		if cvt == "" {
-			lines = append(lines, l.emitUnsupported(inst, "unsupported fp convert operand")...)
-			return lines, nil
-		}
-		lines = append(lines, cvt)
-		if isSS2SD {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-		}
-		return lines, nil
-	}
-
-	// AVX path
+	srcS, srcD := "s31", "d31"
 	if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
-		if _, _, _, _, _, sLowS, sLowD, okXS := getVectorDesc(srcReg); okXS {
-			if isSS2SD {
-				lines = append(lines, fmt.Sprintf("    fcvt d30, %s", sLowS))
-			} else {
-				lines = append(lines, fmt.Sprintf("    fcvt s30, %s", sLowD))
-			}
-		} else {
+		var okXS bool
+		if _, _, _, _, _, srcS, srcD, okXS = getVectorDesc(srcReg); !okXS {
 			lines = append(lines, l.emitUnsupported(inst, "unsupported fp convert src reg")...)
 			return lines, nil
 		}
@@ -353,26 +249,20 @@ func (l *Arm64Lifter) liftFpConvert(inst disasm.Instruction, nextPC uint64, line
 		lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 		if isSS2SD {
 			lines = append(lines, "    ldr s31, [x28, x16]")
-			lines = append(lines, "    fcvt d30, s31")
 		} else {
 			lines = append(lines, "    ldr d31, [x28, x16]")
-			lines = append(lines, "    fcvt s30, d31")
 		}
 	} else {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported fp convert operand")...)
 		return lines, nil
 	}
 
-	if s1LowV != "" && dLowV != s1LowV {
-		lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-	}
 	if isSS2SD {
-		lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
+		lines = append(lines, fmt.Sprintf("    fcvt %s, %s", resD, srcS))
 	} else {
-		lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
+		lines = append(lines, fmt.Sprintf("    fcvt %s, %s", resS, srcD))
 	}
-	lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-	return lines, nil
+	return append(lines, finish...), nil
 }
 
 // liftAvxScalarMove handles VMOVSS and VMOVSD.
@@ -417,7 +307,9 @@ func (l *Arm64Lifter) liftAvxScalarMove(inst disasm.Instruction, nextPC uint64, 
 					if s2Reg, ok2 := src2.(x86asm.Reg); ok2 {
 						if _, _, _, s1LowV, _, _, _, okS1 := getVectorDesc(s1Reg); okS1 {
 							if _, _, _, s2LowV, _, _, _, okS2 := getVectorDesc(s2Reg); okS2 {
-								if isDouble {
+								if inst.UpperDead(dstReg, isDouble) {
+									lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s2LowV))
+								} else if isDouble {
 									lines = append(lines, fmt.Sprintf("    mov v30.16b, %s.16b", s2LowV))
 									lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
 									lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
@@ -448,18 +340,48 @@ func (l *Arm64Lifter) liftAvxScalarMove(inst disasm.Instruction, nextPC uint64, 
 	return lines, nil
 }
 
+// scalarResult says where the lowering of a scalar instruction computes its result (s and d are
+// the names of the same register) and returns the code that completes the destination dst, an
+// XMM register, from it: the lanes above the result come from src1 and a VEX form (vex) clears
+// the upper half of the YMM register.
+//
+// An ARM scalar instruction clears the rest of its destination. That is legal in the guest
+// register itself when nothing reads the lanes above the result before they are written again
+// (Instruction.UpperDead); otherwise the result goes through v30.
+func scalarResult(inst disasm.Instruction, dst, src1 x86asm.Reg, double, vex bool) (s, d string, finish []string) {
+	_, _, _, dLowV, dHighV, dLowS, dLowD, _ := getVectorDesc(dst)
+	if inst.UpperDead(dst, double) {
+		s, d = dLowS, dLowD
+	} else {
+		s, d = "s30", "d30"
+		if _, _, _, s1LowV, _, _, _, ok := getVectorDesc(src1); ok && s1LowV != dLowV {
+			finish = append(finish, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
+		}
+		if double {
+			finish = append(finish, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
+		} else {
+			finish = append(finish, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
+		}
+	}
+	if vex {
+		finish = append(finish, fmt.Sprintf("    movi %s.16b, #0", dHighV))
+	}
+	return s, d, finish
+}
+
 // liftAvxScalarAlu handles 3-operand scalar float ALU (VADDSS, VMULSS, VSUBSS, VDIVSS, VADDSD, VMULSD, VSUBSD, VDIVSD).
 func (l *Arm64Lifter) liftAvxScalarAlu(inst disasm.Instruction, nextPC uint64, armOp string, isDouble bool, lines []string) ([]string, error) {
 	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
 	src1Reg, okSrc1 := inst.Inst.Args[1].(x86asm.Reg)
 	src2 := inst.Inst.Args[2]
 
-	_, _, _, dLowV, dHighV, _, _, okD := getVectorDesc(dstReg)
-	_, _, _, s1LowV, _, s1LowS, s1LowD, okS1 := getVectorDesc(src1Reg)
+	_, _, _, _, _, _, _, okD := getVectorDesc(dstReg)
+	_, _, _, _, _, s1LowS, s1LowD, okS1 := getVectorDesc(src1Reg)
 	if !okDst || !okSrc1 || !okD || !okS1 {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported avx scalar alu dst/src1")...)
 		return lines, nil
 	}
+	resS, resD, finish := scalarResult(inst, dstReg, src1Reg, isDouble, true)
 
 	s2S := "s30"
 	s2D := "d30"
@@ -469,35 +391,27 @@ func (l *Arm64Lifter) liftAvxScalarAlu(inst disasm.Instruction, nextPC uint64, a
 			s2D = rD
 		}
 	} else if mem, okMem := src2.(x86asm.Mem); okMem {
+		if dstReg != src1Reg {
+			// Straight into the result's register: v30 need not be free then.
+			s2S, s2D = resS, resD
+		}
 		lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 		if isDouble {
-			lines = append(lines, "    ldr d30, [x28, x16]")
+			lines = append(lines, fmt.Sprintf("    ldr %s, [x28, x16]", s2D))
 		} else {
-			lines = append(lines, "    ldr s30, [x28, x16]")
+			lines = append(lines, fmt.Sprintf("    ldr %s, [x28, x16]", s2S))
 		}
 	} else {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported avx scalar alu src2")...)
 		return lines, nil
 	}
 
-	// 1. Perform ALU into temporary d30/s30 to avoid clobbering src2 if dstReg == src2
 	if isDouble {
-		lines = append(lines, fmt.Sprintf("    %s d30, %s, %s", armOp, s1LowD, s2D))
+		lines = append(lines, fmt.Sprintf("    %s %s, %s, %s", armOp, resD, s1LowD, s2D))
 	} else {
-		lines = append(lines, fmt.Sprintf("    %s s30, %s, %s", armOp, s1LowS, s2S))
+		lines = append(lines, fmt.Sprintf("    %s %s, %s, %s", armOp, resS, s1LowS, s2S))
 	}
-
-	// 2. Copy lanes 1..3 from src1 into dst
-	lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-
-	// 3. Insert computed scalar into lane 0 of dst
-	if isDouble {
-		lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-	} else {
-		lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-	}
-	lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-	return lines, nil
+	return append(lines, finish...), nil
 }
 
 // liftRound handles ROUNDSD, ROUNDSS, VROUNDSD, VROUNDSS, ROUNDPS, ROUNDPD, VROUNDPS, and VROUNDPD.
@@ -516,15 +430,11 @@ func (l *Arm64Lifter) liftRound(inst disasm.Instruction, nextPC uint64, lines []
 
 	var immVal uint8
 	if isScalar {
-		var s1LowV string
+		var s1Reg x86asm.Reg
 		var src2 x86asm.Arg
 		var imm x86asm.Arg
 		if isAvx {
-			if s1Reg, okS1 := inst.Inst.Args[1].(x86asm.Reg); okS1 {
-				if _, _, _, sLow, _, _, _, okDesc := getVectorDesc(s1Reg); okDesc {
-					s1LowV = sLow
-				}
-			}
+			s1Reg, _ = inst.Inst.Args[1].(x86asm.Reg)
 			src2 = inst.Inst.Args[2]
 			imm = inst.Inst.Args[3]
 		} else {
@@ -543,22 +453,27 @@ func (l *Arm64Lifter) liftRound(inst disasm.Instruction, nextPC uint64, lines []
 			frintOp = "frintz" // trunc
 		}
 
+		resS, resD := "s30", "d30"
+		var finish []string
+		if isAvx {
+			resS, resD, finish = scalarResult(inst, dstReg, s1Reg, isDouble, true)
+		}
 		if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
 			if _, _, _, _, _, sLowS, sLowD, okDesc := getVectorDesc(srcReg); okDesc {
 				if isDouble {
-					lines = append(lines, fmt.Sprintf("    %s d30, %s", frintOp, sLowD))
+					lines = append(lines, fmt.Sprintf("    %s %s, %s", frintOp, resD, sLowD))
 				} else {
-					lines = append(lines, fmt.Sprintf("    %s s30, %s", frintOp, sLowS))
+					lines = append(lines, fmt.Sprintf("    %s %s, %s", frintOp, resS, sLowS))
 				}
 			}
 		} else if mem, okMem := src2.(x86asm.Mem); okMem {
 			lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 			if isDouble {
 				lines = append(lines, "    ldr d30, [x28, x16]")
-				lines = append(lines, fmt.Sprintf("    %s d30, d30", frintOp))
+				lines = append(lines, fmt.Sprintf("    %s %s, d30", frintOp, resD))
 			} else {
 				lines = append(lines, "    ldr s30, [x28, x16]")
-				lines = append(lines, fmt.Sprintf("    %s s30, s30", frintOp))
+				lines = append(lines, fmt.Sprintf("    %s %s, s30", frintOp, resS))
 			}
 		} else {
 			lines = append(lines, l.emitUnsupported(inst, "unsupported round src")...)
@@ -566,15 +481,7 @@ func (l *Arm64Lifter) liftRound(inst disasm.Instruction, nextPC uint64, lines []
 		}
 
 		if isAvx {
-			if s1LowV != "" && dLowV != s1LowV {
-				lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-			}
-			if isDouble {
-				lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-			} else {
-				lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-			}
-			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
+			lines = append(lines, finish...)
 		} else {
 			if isDouble {
 				lines = append(lines, fmt.Sprintf("    fmov %s, d30", dLowD))
@@ -765,7 +672,7 @@ func (l *Arm64Lifter) liftAvxMinMax(inst disasm.Instruction, nextPC uint64, line
 	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
 	s1Reg, okS1 := inst.Inst.Args[1].(x86asm.Reg)
 	_, _, _, dLowV, dHighV, _, _, okD := getVectorDesc(dstReg)
-	_, _, _, s1LowV, _, s1LowS, s1LowD, okS1D := getVectorDesc(s1Reg)
+	_, _, _, s1LowV, _, _, _, okS1D := getVectorDesc(s1Reg)
 	if !okDst || !okS1 || !okD || !okS1D {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported avx min/max dst/src1")...)
 		return lines, nil
@@ -773,15 +680,6 @@ func (l *Arm64Lifter) liftAvxMinMax(inst disasm.Instruction, nextPC uint64, line
 
 	isDouble := (op == x86asm.VMAXSD || op == x86asm.VMINSD)
 	isMax := (op == x86asm.VMAXSD || op == x86asm.VMAXSS)
-	armOp := "fmin"
-	if isMax {
-		armOp = "fmax"
-	}
-
-	// x86 semantics: max(a, b) = a > b ? a : b, min(a, b) = a < b ? a : b (b when either is
-	// NaN or both are zero). The selected element ends up in lane 0 of v30.
-	_ = armOp
-	_, _ = s1LowS, s1LowD
 	src2 := inst.Inst.Args[2]
 	s2V := ""
 	if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
@@ -801,27 +699,17 @@ func (l *Arm64Lifter) liftAvxMinMax(inst disasm.Instruction, nextPC uint64, line
 		lines = append(lines, l.emitUnsupported(inst, "unsupported avx min/max src2")...)
 		return lines, nil
 	}
-	el := "s"
+	arr := "s"
 	if isDouble {
-		el = "d"
+		arr = "d"
 	}
-	a, b := s1LowV, s2V
-	if !isMax {
-		a, b = b, a
+	if inst.UpperDead(dstReg, isDouble) {
+		lines = append(lines, x86MinMax(isMax, arr, dLowV, s1LowV, s2V)...)
+		return append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV)), nil
 	}
-	lines = append(lines, fmt.Sprintf("    fcmgt %s30, %s%s, %s%s", el, el, a[1:], el, b[1:]),
-		fmt.Sprintf("    bsl v30.16b, %s.16b, %s.16b", s1LowV, s2V))
-
-	if dLowV != s1LowV {
-		lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-	}
-	if isDouble {
-		lines = append(lines, fmt.Sprintf("    mov %s.d[0], v30.d[0]", dLowV))
-	} else {
-		lines = append(lines, fmt.Sprintf("    mov %s.s[0], v30.s[0]", dLowV))
-	}
-	lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-	return lines, nil
+	_, _, finish := scalarResult(inst, dstReg, s1Reg, isDouble, true)
+	lines = append(lines, x86MinMax(isMax, arr, "v30", s1LowV, s2V)...)
+	return append(lines, finish...), nil
 }
 
 // liftAvxDoubleAlu handles VADDPD, VSUBPD, VMULPD, and VDIVPD.
@@ -966,29 +854,25 @@ func (l *Arm64Lifter) liftSqrt(inst disasm.Instruction, isDouble, isScalar, isRs
 			src2 = inst.Inst.Args[1]
 		}
 
-		_, _, _, dLowV, dHighV, _, _, okD := getVectorDesc(dstReg)
-		_, _, _, s1LowV, _, _, _, okS1 := getVectorDesc(src1Reg)
+		_, _, _, _, _, _, _, okD := getVectorDesc(dstReg)
+		_, _, _, _, _, _, _, okS1 := getVectorDesc(src1Reg)
 		if !okD || !okS1 {
 			lines = append(lines, l.emitUnsupported(inst, "sqrt scalar invalid dst")...)
 			return lines, nil
 		}
+		resS, resD, finish := scalarResult(inst, dstReg, src1Reg, isDouble, isVex)
 
-		// Read src2 into v16 scalar
+		srcS, srcD := "s30", "d30"
 		if mem, okMem := src2.(x86asm.Mem); okMem {
 			lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 			if isDouble {
-				lines = append(lines, "    ldr d16, [x28, x16]")
+				lines = append(lines, "    ldr d30, [x28, x16]")
 			} else {
-				lines = append(lines, "    ldr s16, [x28, x16]")
+				lines = append(lines, "    ldr s30, [x28, x16]")
 			}
 		} else if srcReg, okSrc := src2.(x86asm.Reg); okSrc {
-			if _, _, _, s2LowV, _, _, _, okS2 := getVectorDesc(srcReg); okS2 {
-				if isDouble {
-					lines = append(lines, fmt.Sprintf("    mov v16.d[0], %s.d[0]", s2LowV))
-				} else {
-					lines = append(lines, fmt.Sprintf("    mov v16.s[0], %s.s[0]", s2LowV))
-				}
-			} else {
+			var okS2 bool
+			if _, _, _, _, _, srcS, srcD, okS2 = getVectorDesc(srcReg); !okS2 {
 				lines = append(lines, l.emitUnsupported(inst, "sqrt invalid src2 reg")...)
 				return lines, nil
 			}
@@ -996,28 +880,13 @@ func (l *Arm64Lifter) liftSqrt(inst disasm.Instruction, isDouble, isScalar, isRs
 
 		// Perform sqrt
 		if isDouble {
-			lines = append(lines, "    fsqrt d16, d16")
+			lines = append(lines, fmt.Sprintf("    fsqrt %s, %s", resD, srcD))
 		} else if isRsqrt {
-			lines = append(lines, x86Recip(true, "v16", "v16")...)
+			lines = append(lines, x86Recip(true, "v"+resS[1:], "v"+srcS[1:])...)
 		} else {
-			lines = append(lines, "    fsqrt s16, s16")
+			lines = append(lines, fmt.Sprintf("    fsqrt %s, %s", resS, srcS))
 		}
-
-		// Copy s1 to dst if different
-		if dLowV != s1LowV {
-			lines = append(lines, fmt.Sprintf("    mov %s.16b, %s.16b", dLowV, s1LowV))
-		}
-
-		if isDouble {
-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v16.d[0]", dLowV))
-		} else {
-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v16.s[0]", dLowV))
-		}
-
-		if isVex {
-			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
-		}
-		return lines, nil
+		return append(lines, finish...), nil
 	}
 
 	// Packed SQRT
@@ -1081,22 +950,20 @@ func (l *Arm64Lifter) liftSqrt(inst disasm.Instruction, isDouble, isScalar, isRs
 }
 
 // packedFpToInt32X86 converts four floats (s, a v register) to int32 in d with x86 CVT(T)PS2DQ
-// semantics: NaN and out-of-range lanes give 0x80000000 (ARM FCVTZS saturates or gives 0).
+// semantics: NaN and out-of-range lanes give 0x80000000, as in fpToIntX86.
 // The non-truncating form rounds by the current mode (FRINTX). Scratch: v29, v30, v31.
 func packedFpToInt32X86(d, s string, trunc bool) []string {
-	out := []string{fmt.Sprintf("    fcmeq v30.4s, %s.4s, %s.4s", s, s)} // ordered lanes, before d is written
-	src := s
+	var out []string
+	mask := "v31"
 	if !trunc {
 		out = append(out, fmt.Sprintf("    frintx v31.4s, %s.4s", s))
-		src = "v31"
+		s, mask = "v31", "v29"
 	}
 	return append(out,
-		fmt.Sprintf("    fcvtzs %s.4s, %s.4s", d, src),
-		"    mvni v31.4s, #0x80, lsl #24", // 0x7fffffff
-		fmt.Sprintf("    cmeq v29.4s, %s.4s, v31.4s", d),
-		"    orn v29.16b, v29.16b, v30.16b", // saturated high or NaN
-		"    movi v31.4s, #0x80, lsl #24",   // 0x80000000
-		fmt.Sprintf("    bit %s.16b, v31.16b, v29.16b", d))
+		"    movi v30.4s, #0xcf, lsl #24", // -2^31
+		fmt.Sprintf("    facgt %s.4s, v30.4s, %s.4s", mask, s),
+		fmt.Sprintf("    bsl %s.16b, %s.16b, v30.16b", mask, s),
+		fmt.Sprintf("    fcvtzs %s.4s, %s.4s", d, mask))
 }
 
 // cvtps2phRounding returns the code around the FCVTNs of VCVTPS2PH that applies its imm8

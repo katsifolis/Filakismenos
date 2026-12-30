@@ -129,6 +129,50 @@ class TessCompilerMSL final : public spirv_cross::CompilerMSL {
 public:
     using spirv_cross::CompilerMSL::CompilerMSL;
 
+    /// PS4Recomp: compile(), with the exact functions the shader uses (see emit_instruction).
+    std::string Compile() {
+        std::string source = compile();
+        if (uses_exact_functions) {
+            static constexpr std::string_view marker = "using namespace metal;\n";
+            source.insert(source.find(marker) + marker.size(), ExactFunctions);
+        }
+        return source;
+    }
+
+    /// PS4Recomp: without fast math, 1/x, rsqrt and sqrt are 10, 13 and 14 ALU instructions on
+    /// Apple GPUs. The fast estimate, a correction step and a selection for the inputs the step
+    /// cannot handle (0, infinity, denormals, NaN) are 4, 8 and 7, with the same bits for all 2^32
+    /// inputs (NaN as NaN; compared exhaustively on M4). sqrt: s*s would lose bits for small x,
+    /// so the error of s is taken from s*r - 1 and x*r - s; the constant is one step above 0.5,
+    /// with 0.5 itself one mantissa rounds the wrong way.
+    void emit_instruction(const spirv_cross::Instruction& instr) override {
+        if (instr.op == spv::OpFDiv && instr.length == 4) {
+            const uint32_t* ops = stream(instr);
+            const auto* one = maybe_get<spirv_cross::SPIRConstant>(ops[2]);
+            if (one && !one->specialization && IsF32(ops[0]) && one->scalar_f32() == 1.0f) {
+                uses_exact_functions = true;
+                emit_unary_func_op(ops[0], ops[1], ops[3], "gcn_rcp");
+                return;
+            }
+        }
+        CompilerMSL::emit_instruction(instr);
+    }
+
+    void emit_glsl_op(uint32_t result_type, uint32_t result_id, uint32_t op, const uint32_t* args,
+                      uint32_t count) override {
+        if (op == GLSLstd450InverseSqrt && IsF32(result_type)) {
+            uses_exact_functions = true;
+            emit_unary_func_op(result_type, result_id, args[0], "gcn_rsqrt");
+            return;
+        }
+        if (op == GLSLstd450Sqrt && IsF32(result_type)) {
+            uses_exact_functions = true;
+            emit_unary_func_op(result_type, result_id, args[0], "gcn_sqrt");
+            return;
+        }
+        CompilerMSL::emit_glsl_op(result_type, result_id, op, args, count);
+    }
+
     TessLayout Layout() {
         TessLayout layout;
         if (stage_in_var_id) {
@@ -148,6 +192,46 @@ public:
     }
 
 private:
+    static constexpr std::string_view ExactFunctions = R"(
+static inline float gcn_rcp(float x)
+{
+    float r = fast::divide(1.0f, x);
+    float e = fma(-x, r, 1.0f);
+    float q = fma(r, e, r);
+    return abs(e) < 1.0f ? q : r;
+}
+
+static inline float gcn_rsqrt(float x)
+{
+    float r = fast::rsqrt(x);
+    float p = x * r;
+    float t = fma(x, r, -p);
+    float a = fma(-p, r, 1.0f);
+    float e = fma(-t, r, a);
+    float h = 0.5f * r;
+    float q = fma(h, e, r);
+    return abs(e) < 0.5f ? q : r;
+}
+
+static inline float gcn_sqrt(float x)
+{
+    float r = fast::rsqrt(x);
+    float s = fast::divide(1.0f, r);
+    float d = fma(-s, r, 1.0f);
+    float t = fma(x, r, -s);
+    float g = fma(d, s, t);
+    float q = fma(0x1.000002p-1f, g, s);
+    return abs(d) < 0.5f ? q : s;
+}
+)";
+    bool uses_exact_functions = false;
+
+    bool IsF32(uint32_t type_id) const {
+        const spirv_cross::SPIRType& type = get<spirv_cross::SPIRType>(type_id);
+        return type.basetype == spirv_cross::SPIRType::Float && type.width == 32 &&
+               type.vecsize == 1 && type.columns == 1 && type.array.empty();
+    }
+
     uint32_t InterfaceStructSize(const spirv_cross::SPIRType& type) const {
         uint32_t offset = 0, alignment = 1;
         for (uint32_t i = 0; i < type.member_types.size(); ++i) {
@@ -530,7 +614,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
         ab.msl_buffer = 0;
         msl.add_msl_resource_binding(ab);
     }
-    out = msl.compile();
+    out = msl.Compile();
     KeepBallotsInPlace(out, msl.get_execution_model() == spv::ExecutionModelFragment);
     if (role == StageRole::TessVertex) {
         TakeStageInRegionFromBuffer(out);

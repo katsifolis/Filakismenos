@@ -26,6 +26,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <memory>
+#include <optional>
 
 namespace ps4gnm {
 
@@ -1541,30 +1543,30 @@ static std::atomic<uint64_t> g_uncreatable_images{0};
 
 // A draw decodes the same T# several times (hazard check, depth companions, binding):
 // remember recent results per thread (the decode is a pure function of the 8 dwords).
-bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out) {
-    struct Slot {
-        uint32_t raw[8];
-        uint32_t n;
-        bool used, ok;
-        ImageDesc desc;
-    };
-    static thread_local Slot cache[512];
+DecodedImage& DecodeImageCached(const uint32_t* dwords, uint32_t num_dwords) {
+    // A frame of The Last Guardian has about 500 different T#s. On the heap: as a thread_local array
+    // every thread of the process would get it.
+    constexpr uint32_t kSlots = 2048;
+    static thread_local std::unique_ptr<DecodedImage[]> cache;
+    if (!cache) cache.reset(new DecodedImage[kSlots]);
     uint32_t raw[8];
     for (uint32_t i = 0; i < 8; ++i) raw[i] = i < num_dwords ? dwords[i] : 0;
     uint64_t h = 1469598103934665603ull ^ num_dwords;
     for (uint32_t i = 0; i < 8; ++i) h = (h ^ raw[i]) * 1099511628211ull;
-    Slot& sl = cache[(h ^ (h >> 29)) & 511];
-    if (sl.used && sl.n == num_dwords && memcmp(sl.raw, raw, sizeof(raw)) == 0) {
-        *out = sl.desc;
-        return sl.ok;
-    }
-    const bool ok = DecodeImageUncached(raw, num_dwords < 8 ? num_dwords : 8, out);
+    DecodedImage& sl = cache[(h ^ (h >> 29)) & (kSlots - 1)];
+    if (sl.used && sl.n == num_dwords && memcmp(sl.raw, raw, sizeof(raw)) == 0) return sl;
+    sl.ok = DecodeImageUncached(raw, num_dwords < 8 ? num_dwords : 8, &sl.desc);
     memcpy(sl.raw, raw, sizeof(raw));
     sl.n = num_dwords;
-    sl.desc = *out;
-    sl.ok = ok;
+    sl.guest_bytes = 0;
     sl.used = true;
-    return ok;
+    return sl;
+}
+
+bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out) {
+    const DecodedImage& d = DecodeImageCached(dwords, num_dwords);
+    *out = d.desc;
+    return d.ok;
 }
 
 static bool DecodeImageUncached(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out) {
@@ -2364,29 +2366,21 @@ static inline int16_t S16(uint32_t v) {
     return (int16_t)(v & 0xFFFF);
 }
 
-void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
-    *rs = RenderState{};
-    const uint32_t cc = regs[reg::CB_COLOR_CONTROL];
-    rs->color_mode = Bits(cc, 4, 3);
-    rs->rop3 = Bits(cc, 16, 8);
-    for (uint32_t i = 0; i < 4; ++i) rs->blend_constants[i] = AsFloat(regs[reg::CB_BLEND_RED + i]);
+// The parts of a RenderState. Each function writes its part whole and reads only the registers named
+// in the matching list of RenderStateDecoder (below): a register added here must be added there.
 
-    // ---- color targets + blend
-    uint32_t min_w = 0xFFFFFFFF, min_h = 0xFFFFFFFF;
-    for (uint32_t i = 0; i < kNumColorBuffers; ++i) {
-        ColorTarget& c = rs->color[i];
-        DecodeColorTarget(regs, i, &c);
-        BlendState& b = rs->blend[i];
-        const uint32_t bc = regs[reg::CB_BLEND0_CONTROL + i];
-        b.raw = bc;
-        b.write_mask = c.mtl_write_mask;
-        if (c.enabled) {
-            min_w = std::min(min_w, c.pitch);
-            min_h = std::min(min_h, c.height);
-        }
-        const bool enable = Bits(bc, 30, 1) && !c.blend_bypass;
-        b.enable = enable;
-        if (!enable) continue;
+// rs->color[i] and rs->blend[i]
+static void DecodeTargetPart(const uint32_t* regs, uint32_t i, RenderState* rs) {
+    ColorTarget& c = rs->color[i];
+    DecodeColorTarget(regs, i, &c);
+    BlendState& b = rs->blend[i];
+    b = BlendState{};
+    const uint32_t bc = regs[reg::CB_BLEND0_CONTROL + i];
+    b.raw = bc;
+    b.write_mask = c.mtl_write_mask;
+    const bool enable = Bits(bc, 30, 1) && !c.blend_bypass;
+    b.enable = enable;
+    if (enable) {
         bool ok = true;
         const uint32_t csrc = Bits(bc, 0, 5), cfunc = Bits(bc, 5, 3), cdst = Bits(bc, 8, 5);
         const uint32_t asrc = Bits(bc, 16, 5), afunc = Bits(bc, 21, 3), adst = Bits(bc, 24, 5);
@@ -2413,19 +2407,16 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
             (b.src_rgb != MTLBlendFactorOne || b.dst_rgb != MTLBlendFactorOne)) ok = false;
         b.unsupported = !ok;
     }
-    if (rs->rop3 != 0xCC) {
-        for (auto& b : rs->blend) b.unsupported = true; // Metal has no logic ops
-    }
+    if (Bits(regs[reg::CB_COLOR_CONTROL], 16, 8) != 0xCC) b.unsupported = true; // ROP3: Metal has no logic ops
+}
 
-    // ---- depth target + depth/stencil state
+// rs->depth and rs->ds
+static void DecodeDepthPart(const uint32_t* regs, RenderState* rs) {
     DepthTarget& db = rs->depth;
     DecodeDepthTarget(regs, &db);
-    if (db.bound) {
-        min_w = std::min(min_w, db.pitch);
-        min_h = std::min(min_h, db.height);
-    }
     const uint32_t dc = regs[reg::DB_DEPTH_CONTROL];
     DepthStencilState& ds = rs->ds;
+    ds = DepthStencilState{};
     const bool stencil_enable = Bits(dc, 0, 1), depth_enable = Bits(dc, 1, 1),
                depth_write = Bits(dc, 2, 1), bounds = Bits(dc, 3, 1), backface = Bits(dc, 7, 1);
     ds.depth_test = depth_enable && db.DepthValid();
@@ -2461,9 +2452,14 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
         }
         ds.unsupported_stencil_op = !ok;
     }
+}
 
+// rs->raster, viewports, scissors, num_viewports, scissor and scissor_empty. Returns whether an empty
+// scissor means the target extent (ApplyUnsetScissor).
+static bool DecodeRasterPart(const uint32_t* regs, RenderState* rs) {
     // ---- raster / primitive
     RasterState& r = rs->raster;
+    r = RasterState{};
     r.prim = (PrimitiveType)regs[reg::VGT_PRIMITIVE_TYPE];
     switch (r.prim) {
     case PrimitiveType::PointList: r.mtl_primitive = MTLPrimitiveTypePoint; break;
@@ -2565,6 +2561,9 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
     const bool xs_en = Bits(vte, 0, 1), xo_en = Bits(vte, 1, 1), ys_en = Bits(vte, 2, 1),
                yo_en = Bits(vte, 3, 1), zs_en = Bits(vte, 4, 1), zo_en = Bits(vte, 5, 1);
     const bool vport_scissor = Bits(regs[reg::PA_SC_MODE_CNTL_0], 1, 1) != 0;
+    rs->num_viewports = 0;
+    rs->viewports[0] = Viewport{}; // (read by the frame capture without a viewport)
+    rs->scissors[0] = ScissorRect{};
     for (uint32_t i = 0; i < kNumViewports; ++i) {
         const uint32_t vb = reg::PA_CL_VPORT_XSCALE + i * 6;
         const float xscale_raw = AsFloat(regs[vb + 0]);
@@ -2623,8 +2622,6 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
     rs->scissor_empty = rs->scissor.width == 0 || rs->scissor.height == 0;
     for (uint32_t i = 0; i < rs->num_viewports; ++i)
         rs->scissor_empty |= rs->scissors[i].width == 0 || rs->scissors[i].height == 0;
-    rs->render_width = min_w == 0xFFFFFFFF ? 0 : min_w;
-    rs->render_height = min_h == 0xFFFFFFFF ? 0 : min_h;
     const bool scissor_unset =
         regs[reg::PA_SC_WINDOW_OFFSET] == 0 && regs[reg::PA_SC_WINDOW_SCISSOR_TL] == 0 &&
         regs[reg::PA_SC_WINDOW_SCISSOR_BR] == 0 && regs[reg::PA_SC_GENERIC_SCISSOR_TL] == 0 &&
@@ -2639,12 +2636,235 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
         regs[reg::PA_SC_GENERIC_SCISSOR_BR] == 0x40004000u && vport_scissor && rs->num_viewports == 0 &&
         regs[reg::PA_SC_VPORT_SCISSOR_0_TL] == 0x80000000u &&
         regs[reg::PA_SC_VPORT_SCISSOR_0_TL + 1] == 0x40004000u;
-    if (rs->scissor_empty && (scissor_unset || missing_screen_scissor) && rs->render_width && rs->render_height) {
-        rs->scissor = {0, 0, rs->render_width, rs->render_height};
-        for (uint32_t i = 0; i < rs->num_viewports; ++i) rs->scissors[i] = rs->scissor;
-        rs->scissor_empty = false;
+    return scissor_unset || missing_screen_scissor;
+}
+
+// rs->render_width and render_height, from the decoded targets
+static void DecodeRenderExtent(RenderState* rs) {
+    uint32_t min_w = 0xFFFFFFFF, min_h = 0xFFFFFFFF;
+    for (const ColorTarget& c : rs->color) {
+        if (!c.enabled) continue;
+        min_w = std::min(min_w, c.pitch);
+        min_h = std::min(min_h, c.height);
     }
+    if (rs->depth.bound) {
+        min_w = std::min(min_w, rs->depth.pitch);
+        min_h = std::min(min_h, rs->depth.height);
+    }
+    rs->render_width = min_w == 0xFFFFFFFF ? 0 : min_w;
+    rs->render_height = min_h == 0xFFFFFFFF ? 0 : min_h;
+}
+
+static void ApplyUnsetScissor(bool unset, RenderState* rs) {
+    if (!rs->scissor_empty || !unset || !rs->render_width || !rs->render_height) return;
+    rs->scissor = {0, 0, rs->render_width, rs->render_height};
+    for (uint32_t i = 0; i < rs->num_viewports; ++i) rs->scissors[i] = rs->scissor;
+    rs->scissor_empty = false;
+}
+
+// The values that are plain fields of a few registers: cheaper to decode than to compare
+static void DecodePlainPart(const uint32_t* regs, RenderState* rs) {
+    const uint32_t cc = regs[reg::CB_COLOR_CONTROL];
+    rs->color_mode = Bits(cc, 4, 3);
+    rs->rop3 = Bits(cc, 16, 8);
+    for (uint32_t i = 0; i < 4; ++i) rs->blend_constants[i] = AsFloat(regs[reg::CB_BLEND_RED + i]);
     rs->msaa_samples = 1u << Bits(regs[reg::PA_SC_AA_CONFIG], 0, 3);
+}
+
+void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
+    *rs = RenderState{};
+    DecodePlainPart(regs, rs);
+    for (uint32_t i = 0; i < kNumColorBuffers; ++i) DecodeTargetPart(regs, i, rs);
+    DecodeDepthPart(regs, rs);
+    const bool unset_scissor = DecodeRasterPart(regs, rs);
+    DecodeRenderExtent(rs);
+    ApplyUnsetScissor(unset_scissor, rs);
+}
+
+// ---- RenderStateDecoder: the registers each part is decoded from
+struct RegRange {
+    uint32_t first, count;
+};
+constexpr RegRange kTargetRegs[] = {{reg::CB_COLOR0_BASE, kNumColorBuffers * reg::CB_COLOR_STRIDE},
+                                    {reg::CB_BLEND0_CONTROL, kNumColorBuffers},
+                                    {reg::CB_TARGET_MASK, 2}, // CB_SHADER_MASK
+                                    {reg::SPI_SHADER_COL_FORMAT, 1},
+                                    {reg::CB_COLOR_CONTROL, 1}};
+constexpr RegRange kDepthRegs[] = {{reg::DB_RENDER_CONTROL, 1},
+                                   {reg::DB_DEPTH_VIEW, 1},
+                                   {reg::DB_HTILE_DATA_BASE, 1},
+                                   {reg::DB_DEPTH_BOUNDS_MIN, 4}, // _MAX, DB_STENCIL_CLEAR, DB_DEPTH_CLEAR
+                                   {reg::DB_Z_INFO, 8},           // ..DB_DEPTH_SLICE
+                                   {reg::DB_STENCIL_CONTROL, 3},  // DB_STENCILREFMASK, _BF
+                                   {reg::DB_DEPTH_CONTROL, 1},
+                                   {0xA2AF, 1}}; // DB_HTILE_SURFACE
+constexpr RegRange kRasterRegs[] = {{reg::PA_SC_SCREEN_SCISSOR_TL, 2},
+                                    {reg::PA_SC_WINDOW_OFFSET, 3}, // PA_SC_WINDOW_SCISSOR_TL, _BR
+                                    {reg::PA_SC_GENERIC_SCISSOR_TL, 2},
+                                    {reg::PA_SC_VPORT_SCISSOR_0_TL, 2 * kNumViewports},
+                                    {reg::VGT_MULTI_PRIM_IB_RESET_INDX, 1},
+                                    {reg::PA_CL_VPORT_XSCALE, 6 * kNumViewports},
+                                    {reg::PA_CL_CLIP_CNTL, 3}, // PA_SU_SC_MODE_CNTL, PA_CL_VTE_CNTL
+                                    {reg::PA_SU_LINE_CNTL, 1},
+                                    {reg::PA_SC_MODE_CNTL_0, 1},
+                                    {reg::VGT_MULTI_PRIM_IB_RESET_EN, 1},
+                                    {reg::PA_SU_POLY_OFFSET_CLAMP, 5}, // ..PA_SU_POLY_OFFSET_BACK_OFFSET
+                                    {reg::VGT_PRIMITIVE_TYPE, 1}};
+
+template <size_t N>
+constexpr uint32_t RegCount(const RegRange (&ranges)[N]) {
+    uint32_t n = 0;
+    for (const RegRange& r : ranges) n += r.count;
+    return n;
+}
+
+// The blocks of 16 context registers a range lies in; 0 for other registers, whose writes are not noted.
+constexpr uint64_t BlocksOf(const RegRange& r) {
+    if (r.first < 0xA000 || r.first + r.count > 0xA400) return 0;
+    return (~0ull << ((r.first - 0xA000) >> 4)) & (~0ull >> (63 - ((r.first + r.count - 1 - 0xA000) >> 4)));
+}
+
+// Whether a register of the ranges differs from its copy in `key`, which is brought up to date. Of the
+// context registers only the blocks `written` can differ.
+template <const auto& kRanges, size_t... I>
+static bool UpdateKeyImpl(const uint32_t* regs, uint32_t* key, uint64_t written, std::index_sequence<I...>) {
+    bool changed = false;
+    (([&] {
+         constexpr size_t bytes = kRanges[I].count * 4u;
+         constexpr uint64_t blocks = BlocksOf(kRanges[I]);
+         if ((!blocks || (written & blocks)) && memcmp(key, regs + kRanges[I].first, bytes) != 0) {
+             memcpy(key, regs + kRanges[I].first, bytes);
+             changed = true;
+         }
+         key += kRanges[I].count;
+     }()), ...);
+    return changed;
+}
+template <const auto& kRanges, size_t K>
+static bool UpdateKey(const uint32_t* regs, uint32_t (&key)[K], uint64_t written) {
+    static_assert(K == RegCount(kRanges));
+    return UpdateKeyImpl<kRanges>(regs, key, written, std::make_index_sequence<std::size(kRanges)>());
+}
+
+void RenderStateDecoder::Decode(const uint32_t* regs, const uint32_t cb_extent[kNumColorBuffers],
+                                uint32_t db_extent, RenderState* out, uint64_t written) {
+    if (first_) written = ~0ull; // the keys hold nothing yet
+    // (| and not ||: every key is brought up to date)
+    const bool targets = UpdateKey<kTargetRegs>(regs, target_regs_, written) | first_ |
+                         (memcmp(cb_extent_, cb_extent, sizeof(cb_extent_)) != 0);
+    const bool depth = UpdateKey<kDepthRegs>(regs, depth_regs_, written) | first_;
+    const bool raster = UpdateKey<kRasterRegs>(regs, raster_regs_, written) | first_;
+    if (targets) {
+        memcpy(cb_extent_, cb_extent, sizeof(cb_extent_));
+        for (uint32_t i = 0; i < kNumColorBuffers; ++i) {
+            uint32_t key[kTargetKey];
+            memcpy(key, regs + reg::CB_COLOR0_BASE + i * reg::CB_COLOR_STRIDE, 14 * 4); // CB_COLORn_BASE..DCC_BASE
+            key[14] = regs[reg::CB_BLEND0_CONTROL + i];
+            key[15] = Bits(regs[reg::CB_TARGET_MASK], i * 4, 4) | Bits(regs[reg::CB_SHADER_MASK], i * 4, 4) << 4 |
+                      Bits(regs[reg::SPI_SHADER_COL_FORMAT], i * 4, 4) << 8;
+            key[16] = regs[reg::CB_COLOR_CONTROL];
+            key[17] = cb_extent[i];
+            if (!first_ && !memcmp(key, target_key_[i], sizeof(key))) continue;
+            memcpy(target_key_[i], key, sizeof(key));
+            DecodeTargetPart(regs, i, &rs_);
+            rs_.color[i].extent_width = cb_extent[i] & 0xFFFF;
+            rs_.color[i].extent_height = cb_extent[i] >> 16;
+        }
+    }
+    if (depth) DecodeDepthPart(regs, &rs_);
+    if (raster) unset_scissor_ = DecodeRasterPart(regs, &rs_);
+    if (targets || depth) DecodeRenderExtent(&rs_);
+    if (targets || depth || db_extent != db_extent_) ++targets_gen_;
+    db_extent_ = db_extent;
+    first_ = false;
+
+    DecodePlainPart(regs, out);
+    for (uint32_t i = 0; i < kNumColorBuffers; ++i) {
+        out->color[i] = rs_.color[i];
+        out->blend[i] = rs_.blend[i];
+    }
+    out->depth = rs_.depth;
+    out->depth.extent_width = db_extent & 0xFFFF;
+    out->depth.extent_height = db_extent >> 16;
+    out->ds = rs_.ds;
+    out->raster = rs_.raster;
+    out->num_viewports = rs_.num_viewports;
+    for (uint32_t i = 0; i < std::max(1u, rs_.num_viewports); ++i) {
+        out->viewports[i] = rs_.viewports[i];
+        out->scissors[i] = rs_.scissors[i];
+    }
+    out->scissor = rs_.scissor;
+    out->scissor_empty = rs_.scissor_empty;
+    out->render_width = rs_.render_width;
+    out->render_height = rs_.render_height;
+    ApplyUnsetScissor(unset_scissor_, out); // on the copy: it depends on two parts
+}
+
+const char* RenderStateDifference(const RenderState& a, const RenderState& b) {
+    // a new field changes a size here: compare it below, then update the size
+    static_assert(sizeof(ColorTarget) == 232 && sizeof(BlendState) == 40 && sizeof(DepthTarget) == 168 &&
+                  sizeof(StencilFace) == 20 && sizeof(DepthStencilState) == 68 && sizeof(RasterState) == 64 &&
+                  sizeof(Viewport) == 56 && sizeof(ScissorRect) == 16 && sizeof(RenderState) == 3696);
+    // bit for bit (a NaN equals itself); padding is skipped
+#define SAME(f) if (memcmp(&x.f, &y.f, sizeof(x.f)) != 0) return #f
+    static const auto scissor = [](const ScissorRect& x, const ScissorRect& y) { return !memcmp(&x, &y, sizeof(x)); };
+    for (uint32_t i = 0; i < kNumColorBuffers; ++i) {
+        {
+            const ColorTarget &x = a.color[i], &y = b.color[i];
+            SAME(bound); SAME(enabled); SAME(index); SAME(regs); SAME(address); SAME(pitch); SAME(height);
+            SAME(slice_bytes); SAME(base_slice); SAME(num_slices); SAME(raw_format); SAME(raw_number_type);
+            SAME(dfmt); SAME(nfmt); SAME(conversion); SAME(comp_swap); SAME(swizzle); SAME(bpp); SAME(tile_mode);
+            SAME(fmask_tile_mode); SAME(tiled); SAME(linear_general); SAME(num_samples); SAME(num_fragments);
+            SAME(fast_clear); SAME(compression); SAME(dcc); SAME(blend_clamp); SAME(blend_bypass);
+            SAME(round_truncate); SAME(force_dst_alpha_1); SAME(alt_tile_mode); SAME(endian); SAME(cmask_address);
+            SAME(fmask_address); SAME(dcc_address); SAME(clear_word0); SAME(clear_word1); SAME(target_mask);
+            SAME(shader_mask); SAME(export_format); SAME(mtl_format); SAME(export_swizzle); SAME(mtl_write_mask);
+            SAME(format_exact); SAME(extent_width); SAME(extent_height);
+        }
+        const BlendState &x = a.blend[i], &y = b.blend[i];
+        SAME(enable); SAME(raw); SAME(src_rgb); SAME(dst_rgb); SAME(src_alpha); SAME(dst_alpha); SAME(op_rgb);
+        SAME(op_alpha); SAME(write_mask); SAME(dual_source); SAME(unsupported);
+    }
+    {
+        const DepthTarget &x = a.depth, &y = b.depth;
+        SAME(bound); SAME(regs); SAME(z_format); SAME(stencil_format); SAME(num_samples); SAME(tile_mode);
+        SAME(tiled); SAME(tile_split); SAME(stencil_tile_split); SAME(htile_enable); SAME(htile_linear);
+        SAME(allow_expclear); SAME(z_read_address); SAME(stencil_read_address); SAME(z_write_address);
+        SAME(stencil_write_address); SAME(htile_address); SAME(pitch); SAME(height); SAME(slice_bytes);
+        SAME(base_slice); SAME(num_slices); SAME(z_read_only); SAME(stencil_read_only); SAME(depth_clear_enable);
+        SAME(stencil_clear_enable); SAME(depth_clear); SAME(stencil_clear); SAME(bpp); SAME(mtl_format);
+        SAME(format_exact); SAME(extent_width); SAME(extent_height);
+    }
+    {
+        const DepthStencilState &x = a.ds, &y = b.ds;
+        SAME(depth_test); SAME(depth_write); SAME(depth_compare); SAME(stencil_test); SAME(depth_bounds);
+        SAME(depth_bounds_min); SAME(depth_bounds_max); SAME(unsupported_stencil_op);
+        for (const auto face : {&DepthStencilState::front, &DepthStencilState::back}) {
+            const StencilFace &x = a.ds.*face, &y = b.ds.*face;
+            SAME(compare); SAME(fail); SAME(depth_fail); SAME(pass); SAME(read_mask); SAME(write_mask); SAME(reference);
+        }
+    }
+    {
+        const RasterState &x = a.raster, &y = b.raster;
+        SAME(prim); SAME(mtl_primitive); SAME(needs_emulation); SAME(cull_mode); SAME(cull_front_and_back);
+        SAME(winding); SAME(fill_mode); SAME(depth_bias); SAME(bias_constant); SAME(bias_slope); SAME(bias_clamp);
+        SAME(rasterizer_discard); SAME(clip_disabled); SAME(clip_space_minus_w); SAME(depth_clip);
+        SAME(provoking_last); SAME(primitive_restart); SAME(restart_index); SAME(line_width);
+        SAME(window_offset_on_vertices);
+    }
+    {
+        const RenderState &x = a, &y = b;
+        SAME(color_mode); SAME(rop3); SAME(blend_constants); SAME(num_viewports); SAME(scissor_empty);
+        SAME(msaa_samples); SAME(render_width); SAME(render_height);
+        if (!scissor(x.scissor, y.scissor)) return "scissor";
+    }
+    for (uint32_t i = 0; i < std::max(1u, a.num_viewports); ++i) {
+        const Viewport &x = a.viewports[i], &y = b.viewports[i];
+        SAME(origin_x); SAME(origin_y); SAME(width); SAME(height); SAME(znear); SAME(zfar); SAME(flip_y);
+        if (!scissor(a.scissors[i], b.scissors[i])) return "scissors";
+    }
+#undef SAME
+    return nullptr;
 }
 
 static const char* MtlFmtName(uint32_t f) {
@@ -3075,6 +3295,7 @@ struct TextureCache::Entry {
     // Kept separately from sampled aliases so sampling cannot replace the cached attachment view.
     id<MTLTexture> color_twin = nil;
     bool dirty = true;
+    uint64_t contents = 0;         // sampled: number of the last upload into tex (SampledContents)
     uint64_t cpu_digest = 0;       // sampled: digest of guest bytes at last CPU/GPU-refresh upload
     uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ verified against cpu_digest
     uint64_t readable_bytes = 0;   // sampled: contiguous VM_PROT_READ bytes from address
@@ -3101,6 +3322,7 @@ struct TextureCache::Entry {
     uint64_t volume_generation = ~0ull;
     uint32_t volume_key = 0;
     uint64_t gpu_upload_epoch = 0; // sampled: contents copied on the GPU after writes < this epoch
+    bool async_read = false; // replace on refresh while another queue may still sample this version
     uint64_t alloc_bytes = 0;      // tex.allocatedSize, as counted in MemStats
     mutable uint64_t last_seq = 0, last_ns = 0; // last use (SetUse values at the last lookup)
     // GPU-owned: the last write whose guest byte range is known exactly (NoteExactWrite, or a
@@ -3315,8 +3537,8 @@ TextureCache::EvictResult TextureCache::EvictSuperseded(uint64_t idle_ns, uint64
             r.bytes += e->alloc_bytes;
             TrackLocked(e, -1); // also marks the GPU range index stale
             UnmarkLocked(e);
+            RemoveGpuLocked(it);
             DropEntryLocked(e);
-            entries_.erase(it);
             break;
         }
     }
@@ -3353,7 +3575,10 @@ void TextureCache::DropEntryLocked(Entry* e) {
 
 TextureCache::TextureCache(id<MTLDevice> device, id<MTLCommandQueue> queue, uint8_t* mem_base,
                            uint64_t mem_size)
-    : device_(device), queue_(queue), mem_base_(mem_base), mem_size_(mem_size) {}
+    : device_(device), queue_(queue), mem_base_(mem_base), mem_size_(mem_size) {
+    static std::atomic<uint64_t> caches{0};
+    lookup_version_ = (caches.fetch_add(1) + 1) << 40;
+}
 
 TextureCache::~TextureCache() {
     Clear();
@@ -3361,12 +3586,36 @@ TextureCache::~TextureCache() {
 
 void TextureCache::Clear() {
     TimedLock lk(mutex_);
-    for (auto& kv : entries_) {
-        TrackLocked(kv.second, -1);
-        DropEntryLocked(kv.second);
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        Entry* e = it->second;
+        TrackLocked(e, -1);
+        const auto next = std::next(it);
+        if (e->kind == Entry::Sampled) entries_.erase(it);
+        else RemoveGpuLocked(it);
+        DropEntryLocked(e);
+        it = next;
     }
-    entries_.clear();
     guest_newer_n_.store(0, std::memory_order_relaxed);
+}
+
+void TextureCache::InsertLocked(Entry* e) {
+    if (e->kind != Entry::Sampled) CountAddress(e->address, 1);
+    entries_.emplace(e->address, e);
+}
+
+void TextureCache::RemoveGpuLocked(std::unordered_multimap<uint64_t, Entry*>::iterator it) {
+    const uint64_t address = it->first;
+    entries_.erase(it);
+    CountAddress(address, -1);
+}
+
+void TextureCache::CheckNoTarget(uint64_t address) const {
+    TimedLock lk(mutex_);
+    const auto range = entries_.equal_range(address);
+    for (auto it = range.first; it != range.second; ++it)
+        if (it->second->kind != Entry::Sampled)
+            fprintf(stderr, "[gnm-check] 0x%llx: a GPU-owned surface is not in the address counts\n",
+                    (unsigned long long)address);
 }
 
 void TextureCache::HintAddLocked(uint64_t addr, uint64_t size) const {
@@ -3385,8 +3634,19 @@ bool TextureCache::HintNear(uint64_t addr, uint64_t size) const {
 
 void TextureCache::TrackLocked(const Entry* e, int sign) {
     const bool sampled = e->kind == Entry::Sampled;
-    if (sampled) sampled_ranges_dirty_ = true;
-    else {
+    if (sampled && sign > 0) {
+        sampled_ranges_.push_back({e->address, e->address + e->size, 0, const_cast<Entry*>(e)});
+    } else if (sampled) {
+        ++sampled_gen_; // sampled_memo_ may point to it
+        VoidLookups();
+        const auto sorted_end = sampled_ranges_.begin() + sampled_sorted_;
+        auto it = std::lower_bound(sampled_ranges_.begin(), sorted_end, e->address,
+                                   [](const SampledRange& r, uint64_t v) { return r.addr < v; });
+        while (it != sorted_end && it->addr == e->address && it->e != e) ++it;
+        if (it == sorted_end || it->e != e) // not merged yet
+            it = std::find_if(sorted_end, sampled_ranges_.end(), [e](const SampledRange& r) { return r.e == e; });
+        if (it != sampled_ranges_.end()) it->e = nullptr;
+    } else {
         ++gpu_version_;
         if (sign > 0) HintAddLocked(e->address, e->size);
     }
@@ -3404,12 +3664,15 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
 void TextureCache::SetUse(uint64_t seq, uint64_t now_ns) {
     use_seq_.store(seq, std::memory_order_relaxed);
     use_ns_.store(now_ns, std::memory_order_relaxed);
+    VoidLookups();
 }
 
 TextureCache::EvictResult TextureCache::EvictSampled(const ps4_texcache_policy& p, bool gpu_over, uint64_t now_ns,
                                                      uint64_t completed_seq) {
     EvictResult r;
-    if (!ps4_texcache_evict_due(&p, sampled_bytes_.load(std::memory_order_relaxed), gpu_over)) return r;
+    if (!ps4_texcache_evict_due(&p, sampled_bytes_.load(std::memory_order_relaxed),
+                                sampled_count_.load(std::memory_order_relaxed), gpu_over))
+        return r;
     TimedLock lk(mutex_);
     evict_items_.clear();
     evict_its_.clear();
@@ -3493,23 +3756,36 @@ constexpr uint64_t kPageCheckEpochs = 32;
 
 // Eight independent lanes: in one chain each word waits for the one before it, which made hashing
 // what a frame uploads (30 MB in the menu of Uncharted: The Nathan Drake Collection) most of the encoder thread.
-static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
+template <unsigned Probes = 0>
+static uint64_t HashGuestBytes(const uint8_t* p, uint64_t n) {
     constexpr uint64_t kMul = 0x9e3779b97f4a7c15ULL;
     uint64_t h[8];
     for (uint64_t l = 0; l < 8; ++l) h[l] = (n ^ 0x517cc1b727220a95ULL) + l * kMul;
-    uint64_t i = 0, w;
-    for (; i + 64 <= n; i += 64)
+    uint64_t w;
+    const uint64_t blocks = Probes ? Probes : n / 64;
+    const auto probe = [n](uint64_t k) { return (k * (n - 64) / (Probes - 1)) & ~7ull; };
+    // The probes are far apart and mostly not cached: ask for all of them before hashing the first.
+    if constexpr (Probes)
+        for (uint64_t k = 0; k < Probes; ++k) {
+            __builtin_prefetch(p + probe(k));
+            __builtin_prefetch(p + probe(k) + 63); // the next cache line, where the probe crosses into it
+        }
+    for (uint64_t k = 0; k < blocks; ++k) {
+        uint64_t i = k * 64;
+        if constexpr (Probes) i = probe(k);
         for (uint64_t l = 0; l < 8; ++l) {
             memcpy(&w, p + i + l * 8, 8);
             h[l] = (h[l] ^ w) * kMul;
             h[l] ^= h[l] >> 32;
         }
+    }
     uint64_t r = n;
     for (uint64_t l = 0; l < 8; ++l) {
         r = (r ^ h[l]) * kMul;
         r ^= r >> 32;
     }
-    for (; i < n; i += 8) {
+    // The aligned probes can miss the final bytes of a partially readable surface.
+    for (uint64_t i = Probes ? n - 8 : blocks * 64; i < n; i += 8) {
         w = 0;
         memcpy(&w, p + i, (size_t)std::min<uint64_t>(8, n - i));
         r = (r ^ w) * kMul;
@@ -3526,7 +3802,7 @@ void TextureCache::HashPagesLocked(Entry* e) {
     const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
     e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
     for (size_t k = 0; k < e->page_hashes.size(); ++k)
-        e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
+        e->page_hashes[k] = HashGuestBytes(mem_base_ + e->address + k * kDigestPage,
                                           std::min<uint64_t>(kDigestPage, n - k * kDigestPage));
     e->page_next = 0;
     e->page_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
@@ -3539,7 +3815,7 @@ bool TextureCache::PageUnchangedLocked(Entry* e) {
     const size_t k = e->page_next++ % e->page_hashes.size();
     const uint64_t off = k * kDigestPage;
     return off < e->readable_bytes &&
-           HashGuestPage(mem_base_ + e->address + off, std::min<uint64_t>(kDigestPage, e->readable_bytes - off)) ==
+           HashGuestBytes(mem_base_ + e->address + off, std::min<uint64_t>(kDigestPage, e->readable_bytes - off)) ==
                e->page_hashes[k];
 }
 
@@ -3553,51 +3829,16 @@ bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
     const uint64_t n = e->readable_bytes;
     if (!n) return false;
     const uint8_t* p = mem_base_ + e->address;
-    auto mix64 = [](uint64_t h, uint64_t v) -> uint64_t {
-        v ^= v >> 33;
-        v *= 0xff51afd7ed558ccdULL;
-        v ^= v >> 33;
-        v *= 0xc4ceb9fe1a85ec53ULL;
-        v ^= v >> 33;
-        return (h ^ v) * 0x9e3779b97f4a7c15ULL;
-    };
-    uint64_t h = n ^ 0x517cc1b727220a95ULL;
-    const bool full_scan = (n <= 4096);
-    if (full_scan) {
-        uint64_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
-            h = mix64(h, w);
-        }
-        if (i < n) {
-            uint64_t tail = 0;
-            memcpy(&tail, p + i, (size_t)(n - i));
-            h = mix64(h, tail);
-        }
-    } else {
-        const uint64_t probes = (!e->surf.is_block && e->levels == 1) ? 64 : 16;
-        constexpr uint64_t kBlock = 64;
-        const uint64_t span = n - kBlock;
-        for (uint64_t k = 0; k < probes; ++k) {
-            const uint64_t off = ((k * span) / (probes - 1)) & ~7ull;
-            for (uint64_t j = 0; j < kBlock; j += 8) {
-                uint64_t w;
-                memcpy(&w, p + off + j, 8);
-                h = mix64(h, w);
-            }
-        }
-        uint64_t last;
-        memcpy(&last, p + n - 8, 8);
-        h = mix64(h, last);
-    }
-    *out = h;
+    if (n <= kDigestPage) *out = HashGuestBytes(p, n);
+    else if (!e->surf.is_block && e->levels == 1) *out = HashGuestBytes<64>(p, n);
+    else *out = HashGuestBytes<16>(p, n);
     return true;
 }
 
 bool TextureCache::UploadLocked(Entry* e) {
     const double t0 = CFAbsoluteTimeGetCurrent();
     const uint64_t before = stats.uploads;
+    e->contents = ++contents_serial_;
     const bool ok = UploadLockedImpl(e);
     if (!ok || stats.uploads != before)
         ps4_gnm_hitch_note_upload((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
@@ -3774,8 +4015,8 @@ static uint32_t MaxMips(uint32_t w, uint32_t h, uint32_t d) {
     return BitWidth(std::max(w, std::max(h, d)));
 }
 
-id<MTLTexture> TextureCache::GetTexture(const ImageDesc& img) {
-    return GetTextureImpl(img, nullptr, nullptr);
+id<MTLTexture> TextureCache::GetTexture(const ImageDesc& img, bool async_read) {
+    return GetTextureImpl(img, nullptr, nullptr, 0, async_read);
 }
 
 id<MTLTexture> TextureCache::GetTextureForGpuUpload(const ImageDesc& img, uint64_t write_epoch,
@@ -3788,8 +4029,35 @@ id<MTLTexture> TextureCache::GetTextureForGpuUpload(const ImageDesc& img, uint64
 id<MTLTexture> TextureCache::GetTextureForGpuRefresh(const ImageDesc& img, uint64_t upload_epoch, uint64_t min_bytes,
                                                      GpuUpload* up) {
     const uint64_t epochs[2] = {0, upload_epoch};
-    *up = GpuUpload{};
+    up->tex = nil; // the rest is filled in with it
     return GetTextureImpl(img, epochs, up, std::max<uint64_t>(1, min_bytes));
+}
+
+uint32_t TextureCache::MemoSlot(const uint32_t raw[8]) {
+    uint64_t q[2];
+    memcpy(q, raw, sizeof(q)); // address, format, size, swizzle, levels
+    return (uint32_t)((q[0] ^ (q[1] ^ q[1] >> 29) * 0x9e3779b97f4a7c15ull) * 0x9e3779b97f4a7c15ull >> (64 - kMemoBits));
+}
+
+id<MTLTexture> TextureCache::FindCurrent(const ImageDesc& img) const {
+    if (MayHoldTarget(img.address)) return nil; // steps 0 and 1 of GetTextureImpl come first
+    const SampledMemo& m = sampled_memo_[MemoSlot(img.raw)];
+    TimedLock lk(mutex_);
+    // Equal T#s decode to equal descriptions. A changed one (SelectMipLevel) has another address than the
+    // T#, and is neither recorded nor found: the entry's address is the T#'s own.
+    if (m.gen != sampled_gen_ || memcmp(m.raw, img.raw, sizeof(m.raw)) || m.e->address != img.address) return nil;
+    const Entry* e = m.e;
+    if (e->dirty || e->cpu_check_epoch != cpu_submit_epoch_.load(std::memory_order_relaxed)) return nil;
+    TouchLocked(e);
+    return e->tex;
+}
+
+uint64_t TextureCache::SampledContents(uint64_t address, id<MTLTexture> tex) const {
+    TimedLock lk(mutex_);
+    auto range = entries_.equal_range(address);
+    for (auto it = range.first; it != range.second; ++it)
+        if (it->second->kind == Entry::Sampled && it->second->tex == tex) return it->second->contents;
+    return 0;
 }
 
 void TextureCache::MarkStale(uint64_t address, id<MTLTexture> tex) {
@@ -3798,6 +4066,7 @@ void TextureCache::MarkStale(uint64_t address, id<MTLTexture> tex) {
     for (auto it = range.first; it != range.second; ++it)
         if (it->second->tex == tex) {
             it->second->dirty = true;
+            VoidLookups();
             it->second->gpu_upload_epoch = 0;
             it->second->cpu_digest_valid = false;
             return;
@@ -3844,9 +4113,27 @@ id<MTLTexture> MipCopySourceView(id<MTLTexture> src, MTLPixelFormat format, uint
     return src.pixelFormat == format ? src : [src newTextureViewWithPixelFormat:format];
 }
 
-static bool ViewNeedsPixelFormatUsage(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt) {
+bool ViewNeedsPixelFormatUsage(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt) {
     if (view_fmt == MTLPixelFormatInvalid || view_fmt == base_fmt) return false;
     return view_fmt != SrgbTwinFormat(base_fmt);
+}
+
+MTLPixelFormat SampledViewFormat(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt, CompMapping* swizzle) {
+    MTLPixelFormat own = MTLPixelFormatInvalid; // view_fmt with red and blue exchanged
+    switch (view_fmt) {
+    case MTLPixelFormatRGBA8Unorm: own = MTLPixelFormatBGRA8Unorm; break;
+    case MTLPixelFormatRGBA8Unorm_sRGB: own = MTLPixelFormatBGRA8Unorm_sRGB; break;
+    case MTLPixelFormatBGRA8Unorm: own = MTLPixelFormatRGBA8Unorm; break;
+    case MTLPixelFormatBGRA8Unorm_sRGB: own = MTLPixelFormatRGBA8Unorm_sRGB; break;
+    default: return view_fmt;
+    }
+    if (ViewNeedsPixelFormatUsage(base_fmt, own)) return view_fmt;
+    for (uint32_t i = 0; swizzle && i < 4; ++i) {
+        CompSwizzle& c = (*swizzle)[i];
+        if (c == CompSwizzle::Red) c = CompSwizzle::Blue;
+        else if (c == CompSwizzle::Blue) c = CompSwizzle::Red;
+    }
+    return own;
 }
 
 // What a storage image texture needs beyond its writes: the shaders' atomics are Metal texture
@@ -3871,7 +4158,7 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
     td.arrayLength = e->tex.arrayLength;
     td.sampleCount = e->tex.sampleCount;
     td.storageMode = e->tex.storageMode;
-    td.usage = has | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed;
+    td.usage = has | needed;
     id<MTLTexture> t = NewTextureLocked(td);
     if (!t) return false;
     const MTLSize sz = MTLSizeMake(e->tex.width, e->tex.height, e->tex.depth);
@@ -3903,7 +4190,7 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
     if (!img.valid || img.address == 0 || img.pixel.mtl_format == 0 || img.pixel.compressed ||
         img.pixel.bytes_per_block == 0 || !device_)
         return;
-    if (!HintNear(img.address, 1)) return;
+    if (!MayHoldTarget(img.address)) return;
     const bool is3d = img.mtl_texture_type == MTLTextureType3D;
     const uint32_t width = img.width;
     const uint32_t height =
@@ -3919,7 +4206,7 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
             if (is3d != (c->tex_type == MTLTextureType3D)) return false;
             if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
             return c->samples == 1 && GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
-                   c->width >= width && c->height >= height && c->layers >= layers;
+                   c->width == width && c->height == height && c->layers >= layers;
         };
         if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
             MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
@@ -3929,24 +4216,23 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
         }
         return;
     }
-    const SurfaceDesc sd = img.ToSurfaceDesc();
-    if (sd.bpp == 0) return;
-    SurfaceLayout image_layout{};
-    if (!ComputeSurfaceLayout(sd, &image_layout)) return;
+    // Only a matching 2D target can need a new view. Different dimensions use an alias copy.
+    if (img.num_samples != 1 || is3d || layers != 1 || uint64_t(width) * height < 256 * 256) return;
     TimedLock lk(mutex_);
-    const auto texel_fits = [&](const Entry* c) {
-        if (is3d != (c->tex_type == MTLTextureType3D)) return false;
-        if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
-        if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
-        return c->size >= image_layout.total_size;
+    const auto needs_view = [&](const Entry* e) {
+        return e->tex_type == MTLTextureType2D && e->width == width && e->height == height &&
+               SampledViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format) &&
+               !(e->tex.usage & MTLTextureUsagePixelFormatView);
     };
-    Entry* rt = LastWrittenLocked(img.address, Entry::Color,
-                                  [&](const Entry* c) { return texel_fits(c) && c->width >= width && c->height >= height; });
-    if (!rt) rt = LastWrittenLocked(img.address, Entry::Color, texel_fits);
-    if (rt && rt->width == width && rt->height == height &&
-        ViewNeedsPixelFormatUsage((MTLPixelFormat)rt->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
-        UpgradeEntryUsageLocked(rt, MTLTextureUsagePixelFormatView);
-    }
+    if (!LastWrittenLocked(img.address, Entry::Color, needs_view)) return;
+    SurfaceLayout layout{};
+    if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return;
+    Entry* rt = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* c) {
+        return c->tex_type != MTLTextureType3D && c->samples == 1 && c->width >= width && c->height >= height &&
+               GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
+               c->size >= layout.total_size;
+    });
+    if (rt && needs_view(rt)) UpgradeEntryUsageLocked(rt, MTLTextureUsagePixelFormatView);
 }
 
 TextureCache::Entry* TextureCache::VolumeSourceLocked(const ImageDesc& img) const {
@@ -4002,7 +4288,7 @@ void TextureCache::VolumeToLayersLocked(Entry* e) {
 // A volume about to be stored to whose memory was drawn to layer by layer since: a dispatch that
 // stores only part of it keeps the rest, so it gets the layers first.
 void TextureCache::PrepareVolumeStorage(const ImageDesc& img) {
-    if (!img.valid || img.address == 0 || !device_) return;
+    if (!img.valid || img.address == 0 || !device_ || !MayHoldTarget(img.address)) return;
     id<MTLTexture> layers = nil;
     {
         TimedLock lk(mutex_);
@@ -4038,7 +4324,7 @@ void TextureCache::CopyLayersToVolumeLocked(id<MTLTexture> layers, id<MTLTexture
 }
 
 void TextureCache::PrepareVolume(const ImageDesc& img) {
-    if (!img.valid || img.address == 0 || !device_) return;
+    if (!img.valid || img.address == 0 || !device_ || !MayHoldTarget(img.address)) return;
     TimedLock lk(mutex_);
     Entry* e = VolumeSourceLocked(img);
     if (!e) return;
@@ -4066,20 +4352,18 @@ void TextureCache::PrepareVolume(const ImageDesc& img) {
 // gpu_epochs: {write_epoch, upload_epoch} for GetTextureForGpuUpload / GetTextureForGpuRefresh,
 // nullptr for GetTexture. refresh_min_bytes > 0: refresh mode (GetTextureForGpuRefresh).
 id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
-                                            uint64_t refresh_min_bytes) {
+                                            uint64_t refresh_min_bytes, bool async_read) {
     if (!img.valid || img.address == 0 || img.pixel.mtl_format == 0 || !device_) return nil;
     const SurfaceDesc sd = img.ToSurfaceDesc();
     if (sd.bpp == 0) return nil;
-    SurfaceLayout image_layout{};
-    bool have_image_layout = false;
+    std::optional<SurfaceLayout> image_layout; // 400 bytes: made only when needed
     bool image_layout_valid = false;
     const auto ensure_image_layout = [&]() -> bool {
-        if (!have_image_layout) {
-            have_image_layout = true;
-            image_layout_valid = ComputeSurfaceLayout(sd, &image_layout);
-        }
+        if (!image_layout) image_layout_valid = ComputeSurfaceLayout(sd, &image_layout.emplace());
         return image_layout_valid;
     };
+    // no GPU-owned surface at the address: steps 0 and 1 below find nothing
+    const bool may_hold_target = MayHoldTarget(img.address);
     TimedLock lk(mutex_);
 
     const bool is_1d_array_as_2d = img.type == ImageType::Color1DArray && img.num_layers > 2048;
@@ -4098,7 +4382,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     }
 
     // 0) a volume rendered layer by layer, as PrepareVolume copied it
-    if (Entry* e = VolumeSourceLocked(img); e && e->volume && e->volume.depth == img.depth) {
+    if (Entry* e = may_hold_target ? VolumeSourceLocked(img) : nullptr; e && e->volume && e->volume.depth == img.depth) {
         const uint32_t key = img.pixel.mtl_format ^ ((uint32_t)img.view_swizzle.r << 16) ^
                              ((uint32_t)img.view_swizzle.g << 20) ^ ((uint32_t)img.view_swizzle.b << 24) ^
                              ((uint32_t)img.view_swizzle.a << 28);
@@ -4136,17 +4420,24 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
         if (c->samples != img.num_samples) return false;
         if (!ensure_image_layout()) return false;
-        uint64_t bytes = image_layout.total_size;
+        uint64_t bytes = image_layout->total_size;
         // The slices POW2PAD adds hold no texels: a cube's 6 rendered faces are all of it.
         if (levels == 1 && img.layout_layers > img.num_layers) bytes = bytes / img.layout_layers * img.num_layers;
         return c->size >= bytes;
     };
     Entry* rt = nullptr;
     Entry* prefix = nullptr;
-    if (!img.pixel.compressed) {
-        rt = LastWrittenLocked(img.address, Entry::Color,
-                               [&](const Entry* c) { return texel_fits(c) && c->width >= width && c->height >= height; });
-        Entry* newest = LastWrittenLocked(img.address, Entry::Color, texel_fits);
+    if (may_hold_target && !img.pixel.compressed) {
+        Entry* newest = nullptr;
+        uint64_t last_write = 0;
+        for (auto it = range.first; it != range.second; ++it) {
+            Entry* c = it->second;
+            if (c->kind != Entry::Color || !c->tex) continue;
+            last_write = std::max(last_write, c->write_order);
+            if (!texel_fits(c)) continue;
+            if (!newest || c->write_order > newest->write_order) newest = c;
+            if (c->width >= width && c->height >= height && (!rt || c->write_order > rt->write_order)) rt = c;
+        }
         if (!rt) {
             rt = newest;
         } else if (newest && newest->write_order > rt->write_order &&
@@ -4162,7 +4453,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         // mode, texel size) holds the image's first rows: DRIVECLUB's reflection probe draws a
         // 768x384 target and samples it with a 768x512 mipmapped T# of the same pitch. Its rows
         // are copied over the covering surface's (see the copy below).
-        if (rt && img.mtl_texture_type == MTLTextureType2D && img.base_level == 0) {
+        if (rt && last_write > rt->write_order && img.mtl_texture_type == MTLTextureType2D && img.base_level == 0) {
             prefix = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* c) {
                 return c != rt && c->write_order > rt->write_order && c->tex_type == MTLTextureType2D &&
                        c->samples == 1 && c->mtl_format == rt->mtl_format && c->surf.pitch == sd.pitch &&
@@ -4203,15 +4494,18 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                                  (first_slice << 6) ^ alias_slices;
             const uint32_t alias_levels = is3d ? levels : 1;
             if (!e->alias || e->alias_key != key || e->alias.mipmapLevelCount != alias_levels) {
-                if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
-                    UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
+                CompMapping view_swizzle = img.view_swizzle;
+                const MTLPixelFormat view_fmt = SampledViewFormat((MTLPixelFormat)e->mtl_format,
+                                                                  (MTLPixelFormat)img.pixel.mtl_format, &view_swizzle);
+                if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, view_fmt)) {
+                    if (!UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView)) return nil;
                 }
                 ReleaseTextureLocked(AliasCopy(e)); // a copy this view replaces
-                e->alias = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                e->alias = [e->tex newTextureViewWithPixelFormat:view_fmt
                                                      textureType:(MTLTextureType)img.mtl_texture_type
                                                           levels:NSMakeRange(0, alias_levels)
                                                           slices:NSMakeRange(first_slice, alias_slices)
-                                                         swizzle:swz];
+                                                         swizzle:ToMTLSwizzle(view_swizzle)];
                 e->alias_key = key;
             }
             return TouchLocked(e), e->alias;
@@ -4226,7 +4520,9 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                                                                                           width:width
                                                                                          height:height
                                                                                       mipmapped:NO];
-            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            td.usage = MTLTextureUsageShaderRead;
+            if (ViewNeedsPixelFormatUsage(td.pixelFormat, (MTLPixelFormat)img.pixel.mtl_format))
+                td.usage |= MTLTextureUsagePixelFormatView;
             td.storageMode = MTLStorageModePrivate;
             id<MTLTexture> copy = NewTextureLocked(td);
             const MTLSize sz = MTLSizeMake(std::min(width, e->width), std::min(height, e->height), 1);
@@ -4298,6 +4594,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         up->block_width = pf.block_width ? pf.block_width : 1;
         up->block_height = pf.block_height ? pf.block_height : 1;
         e->dirty = false;
+        e->contents = ++contents_serial_;
         e->gpu_upload_epoch = gpu_epochs[1];
         stats.uploads++;
         stats.upload_bytes += e->layout.total_size;
@@ -4317,12 +4614,28 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             e->surf.levels == sd.levels && e->surf.layers == sd.layers && e->surf.is_block == sd.is_block &&
             e->surf.alt_tile == sd.alt_tile && e->surf.bank_swizzle == sd.bank_swizzle) {
             // CPU-written linear textures (e.g. Scaleform glyph cache) change dynamically without GPU barriers
-            if (e->surf.tile_mode == TileMode::DisplayLinearAligned ||
-                e->surf.tile_mode == TileMode::DisplayLinearGeneral) {
-                e->dirty = true;
+            const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
+                                e->surf.tile_mode == TileMode::DisplayLinearGeneral;
+            if (linear) {
+                e->dirty = true; // no VoidLookups: FindCurrent never finds a linear one
                 e->cpu_digest_valid = false;
             }
-            const bool need_cpu_check = e->dirty || sub_epoch != e->cpu_check_epoch;
+            if (async_read && e->gpu_upload_epoch) return nil;
+            bool need_cpu_check = e->dirty || sub_epoch != e->cpu_check_epoch;
+            if (e->async_read && (need_cpu_check || (gpu_epochs && !refresh_min_bytes))) {
+                uint64_t dig = 0;
+                if ((gpu_epochs && !refresh_min_bytes) || !e->cpu_digest_valid ||
+                    !ComputeGuestDigestLocked(e, &dig) || dig != e->cpu_digest || !PageUnchangedLocked(e)) {
+                    // The old allocation stays resident through its last command buffer.
+                    TrackLocked(e, -1);
+                    DropEntryLocked(e);
+                    entries_.erase(it);
+                    break;
+                }
+                need_cpu_check = e->dirty = false;
+                e->cpu_check_epoch = sub_epoch;
+                cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (refresh_min_bytes) {
                 // stale contents: big surfaces are copied on the GPU, small ones by the CPU
                 // (MSAA entries take the CPU path, which only clears their dirty flag)
@@ -4360,6 +4673,14 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                     UploadLocked(e);
                 }
             }
+            if (async_read && !e->cpu_digest_valid) return nil;
+            e->async_read |= async_read;
+            if (!may_hold_target && !linear && img.address == ((uint64_t)(img.raw[1] & 0x3f) << 32 | img.raw[0]) << 8) {
+                SampledMemo& m = sampled_memo_[MemoSlot(img.raw)];
+                m.e = e;
+                m.gen = sampled_gen_;
+                memcpy(m.raw, img.raw, sizeof(m.raw));
+            }
             TouchLocked(e);
             stats.hits++;
             return e->tex;
@@ -4384,7 +4705,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     e->surf = sd;
     e->dfmt = img.dfmt;
     e->nfmt = img.nfmt;
-    e->layout = image_layout;
+    e->layout = *image_layout;
     e->size = e->layout.total_size;
 
     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
@@ -4423,12 +4744,14 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     TouchLocked(e);
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
-    entries_.emplace(e->address, e);
+    InsertLocked(e);
+    if (async_read && !e->cpu_digest_valid) return nil;
+    e->async_read = async_read;
     return e->tex;
 }
 
 id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_from_guest, bool written,
-                                            bool guest_write_pending, id<MTLTexture>* grown_from) {
+                                            bool guest_write_pending, id<MTLTexture>* grown_from, bool format_view) {
     if (grown_from) *grown_from = nil;
     if (!cb.bound || cb.mtl_format == 0 || !device_) return nil;
     TimedLock lk(mutex_);
@@ -4454,7 +4777,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                 td.height = h;
                 td.arrayLength = layers;
                 td.sampleCount = 1;
-                td.usage = e->tex.usage;
+                td.usage = e->tex.usage | MTLTextureUsagePixelFormatView;
                 td.storageMode = e->tex.storageMode;
                 id<MTLTexture> t = NewTextureLocked(td);
                 if (!t) return twin ? e->color_twin : e->tex;
@@ -4483,6 +4806,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                     UploadLocked(e);
                 }
             }
+            if (format_view && !UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView)) return nil;
             id<MTLTexture> attachment = e->tex;
             if (twin) {
                 if (!e->color_twin)
@@ -4528,20 +4852,21 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
     td.arrayLength = layers;
     td.sampleCount = cb.num_samples;
     const bool large_gpu_rt = cb.num_samples > 1 || (uint64_t)w * h >= 256 * 256;
-    td.usage = large_gpu_rt
-                   ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)
-                   : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-                      MTLTextureUsagePixelFormatView);
+    // Apple GPUs can compress a render target until a shader needs writes or format reinterpretation.
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (!large_gpu_rt) td.usage |= MTLTextureUsageShaderWrite;
+    if (!large_gpu_rt || td.textureType != MTLTextureType2D || format_view)
+        td.usage |= MTLTextureUsagePixelFormatView;
     td.storageMode = large_gpu_rt ? MTLStorageModePrivate : SharedOrManaged(device_);
     e->tex = NewTextureLocked(td);
     if (!e->tex) {
         DropEntryLocked(e); // nothing created yet: reports nothing
         return nil;
     }
+    e->levels = 1;
     if (load_from_guest && cb.num_samples == 1) {
         // one-time initial contents; afterwards the GPU owns the texture. The Metal format has
         // the same memory layout as the guest surface (BGRA chosen for swapped 8888).
-        e->levels = 1;
         if (guest_write_pending) {
             e->newer_epoch = 1;
             guest_newer_n_.fetch_add(1, std::memory_order_relaxed);
@@ -4559,11 +4884,12 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
     stats.rt_created++;
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
-    entries_.emplace(e->address, e);
+    InsertLocked(e);
     return TouchLocked(e), e->tex;
 }
 
-id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture>* grown_from, bool written) {
+id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture>* grown_from, bool written,
+                                            bool grow) {
     if (grown_from) *grown_from = nil;
     if (!db.bound || db.mtl_format == 0 || !device_) return nil;
     TimedLock lk(mutex_);
@@ -4577,6 +4903,7 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
         if (e->kind == Entry::Depth && e->mtl_format == db.mtl_format && e->width == dw &&
             e->height == dh && e->samples == db.num_samples) {
             if (e->layers < layers) {
+                if (!grow) return nil;
                 MTLTextureDescriptor* td = [MTLTextureDescriptor new];
                 td.textureType = MTLTextureType2DArray;
                 td.pixelFormat = (MTLPixelFormat)db.mtl_format;
@@ -4634,8 +4961,51 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
     if (written) StampWriteLocked(e); // depth or stencil written (a test alone reads it)
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
-    entries_.emplace(addr, e);
+    InsertLocked(e);
     return TouchLocked(e), e->tex;
+}
+
+TextureCache::TargetUse TextureCache::TargetOf(uint64_t address, id<MTLTexture> attachment, bool written) {
+    TimedLock lk(mutex_);
+    const auto range = entries_.equal_range(address);
+    for (auto it = range.first; it != range.second; ++it) {
+        Entry* e = it->second;
+        if (e->kind != Entry::Sampled && (e->tex == attachment || e->color_twin == attachment))
+            return {e, written, (e->tex.usage & MTLTextureUsagePixelFormatView) != 0};
+    }
+    return {};
+}
+
+void TextureCache::TouchTargets(const TargetUse* t, uint32_t n) {
+    TimedLock lk(mutex_);
+    for (uint32_t i = 0; i < n; ++i) {
+        Entry* e = t[i].e;
+        e->generation++;
+        if (e->kind == Entry::Color) {
+            stats.hits++;
+            GpuWroteLocked(e);
+            if (t[i].written) VolumeToLayersLocked(e);
+        }
+        if (t[i].written) StampWriteLocked(e);
+        TouchLocked(e);
+    }
+}
+
+template <class Fn>
+void TextureCache::ForSampledOverlapsLocked(uint64_t addr, uint64_t end, Fn fn) {
+    auto& v = sampled_ranges_;
+    if (sampled_sorted_ != v.size()) {
+        const auto by_addr = [](const SampledRange& a, const SampledRange& b) { return a.addr < b.addr; };
+        std::sort(v.begin() + sampled_sorted_, v.end(), by_addr);
+        std::inplace_merge(v.begin(), v.begin() + sampled_sorted_, v.end(), by_addr);
+        v.erase(std::remove_if(v.begin(), v.end(), [](const SampledRange& r) { return !r.e; }), v.end());
+        uint64_t max_end = 0;
+        for (SampledRange& r : v) r.prefix_end = max_end = std::max(max_end, r.end);
+        sampled_sorted_ = v.size();
+    }
+    auto it = std::lower_bound(v.begin(), v.end(), end, [](const SampledRange& r, uint64_t a) { return r.addr < a; });
+    while (it != v.begin() && (--it)->prefix_end > addr)
+        if (it->e && it->end > addr) fn(it->e);
 }
 
 void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rts, uint64_t write_epoch) {
@@ -4644,6 +5014,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
     // digest once per submission epoch and re-upload only if the guest bytes actually changed.
     if (addr == 0 && size >= mem_size_ && !include_rts && write_epoch == ~0ull) {
         cpu_submit_epoch_.fetch_add(1, std::memory_order_relaxed);
+        VoidLookups();
         return;
     }
     TimedLock lk(mutex_);
@@ -4651,29 +5022,13 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
     auto invalidate_sampled = [&](Entry* e) {
         if (e->gpu_upload_epoch > write_epoch) return; // copied on the GPU after that write
         e->dirty = true;
+        VoidLookups();
         e->cpu_digest_valid = false;
         e->readable_known = false;
         stats.invalidations++;
     };
     if (!include_rts) {
-        if (sampled_ranges_dirty_) {
-            sampled_ranges_.clear();
-            for (auto& kv : entries_)
-                if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
-            std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
-                return a.first->address < b.first->address;
-            });
-            uint64_t max_end = 0;
-            for (auto& [e, prefix_end] : sampled_ranges_)
-                prefix_end = max_end = std::max(max_end, e->address + e->size);
-            sampled_ranges_dirty_ = false;
-        }
-        auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
-                                   [](const auto& range, uint64_t v) { return range.first->address < v; });
-        while (it != sampled_ranges_.begin() && (--it)->second > addr) {
-            Entry* e = it->first;
-            if (e->address + e->size > addr) invalidate_sampled(e);
-        }
+        ForSampledOverlapsLocked(addr, end, invalidate_sampled);
         return;
     }
     for (auto& kv : entries_) {
@@ -4711,35 +5066,28 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
             w[n++] = w[i];
     }
     w.resize(n);
-    std::vector<uint64_t> max_end(n); // max end of w[0..i]
-    for (size_t i = 0; i < n; ++i) max_end[i] = std::max(i ? max_end[i - 1] : 0, w[i].addr + w[i].size);
+    // At each completed command buffer while the encoder waits for the lock: a search per range, no
+    // walk over all textures.
     TimedLock lk(mutex_);
-    for (auto& kv : entries_) {
-        Entry* e = kv.second;
-        if (e->kind != Entry::Sampled) continue;
-        const uint64_t a = e->address, b = e->address + e->size;
-        // ranges starting before the end of the texture, walked back while they can reach it
-        size_t j = std::lower_bound(w.begin(), w.end(), b, [](const WriteRange& r, uint64_t v) { return r.addr < v; }) -
-                   w.begin();
-        while (j > 0 && max_end[j - 1] > a) {
-            const WriteRange& r = w[--j];
-            if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
-                e->dirty = true;
-                e->cpu_digest_valid = false;
-                stats.invalidations++;
-                break;
-            }
-        }
-    }
+    for (const WriteRange& r : w)
+        ForSampledOverlapsLocked(r.addr, r.addr + r.size, [&](Entry* e) {
+            if (e->gpu_upload_epoch > r.epoch) return; // copied on the GPU after that write
+            e->dirty = true;
+            VoidLookups();
+            e->cpu_digest_valid = false;
+            stats.invalidations++;
+        });
 }
 
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address) const {
+    if (!MayHoldTarget(address)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const {
+    if (!MayHoldTarget(address)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Color,
                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
@@ -4749,7 +5097,7 @@ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, u
 uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                       uint64_t* addrs) const {
     if (img.mtl_texture_type != MTLTextureType3D || img.pixel.compressed || img.num_levels < 2 ||
-        !HintNear(img.address, 1))
+        !MayHoldTarget(img.address)) // level 0 is at the address itself (ComputeSurfaceLayout)
         return 0;
     SurfaceLayout layout;
     if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return 0;
@@ -4773,7 +5121,7 @@ uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTextu
 uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                             uint64_t* addrs) const {
     if (!img.pixel.compressed || (img.pixel.bytes_per_block != 16 && img.pixel.bytes_per_block != 8) || img.mtl_texture_type != MTLTextureType2D ||
-        img.num_samples != 1 || (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin) || !HintNear(img.address, 1))
+        img.num_samples != 1 || (img.tile_mode != TileMode::Thin1DThin && img.tile_mode != TileMode::Thin2DThin) || !MayHoldTarget(img.address))
         return 0;
     TimedLock lk(mutex_);
     const auto latest = [&](uint64_t address) {
@@ -4836,33 +5184,61 @@ std::pair<uint64_t, uint64_t> TextureCache::ColorTargetVersion(uint64_t address,
 
 id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTexture> self) const {
     if (!self) return nil;
-    TimedLock lk(mutex_);
     const uint64_t addr = db.z_read_address ? db.z_read_address : db.stencil_read_address;
+    // `self` is the GetDepthTarget texture of `db`, so its entry is at this address: counted once, it is alone
+    const bool alone = address_counts_[AddressSlot(addr)].load(std::memory_order_acquire) <= 1;
+    if (alone && !check_addresses_) return nil;
+    TimedLock lk(mutex_);
     auto range = entries_.equal_range(addr);
     for (auto it = range.first; it != range.second; ++it) {
         const Entry* e = it->second;
         if (e->kind == Entry::Depth && e->tex && e->tex != self && e->mtl_format == (uint32_t)self.pixelFormat &&
-            e->tex.width == self.width && e->tex.height == self.height && e->tex.sampleCount != self.sampleCount)
+            e->tex.width == self.width && e->tex.height == self.height && e->tex.sampleCount != self.sampleCount) {
+            if (alone) fprintf(stderr, "[gnm-check] 0x%llx: a depth sibling is not counted\n", (unsigned long long)addr);
             return TouchLocked(e), e->tex;
+        }
     }
     return nil;
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
+    if (!MayHoldTarget(address)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples) const {
+    if (!MayHoldTarget(address)) return nil;
     TimedLock lk(mutex_);
     const Entry* e = LastWrittenLocked(address, Entry::Depth,
                                        [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
+bool TextureCache::IsAttachment(uint64_t address, __unsafe_unretained id<MTLTexture> depth,
+                                const __unsafe_unretained id<MTLTexture>* color) const {
+    if (!MayHoldTarget(address)) return false;
+    // (an entry's texture is never a view itself: NewTextureLocked)
+    const auto is = [](const Entry* e, __unsafe_unretained id<MTLTexture> t) {
+        return t && e->tex && (t == e->tex || t.parentTexture == e->tex);
+    };
+    const auto any = [](const Entry*) { return true; };
+    TimedLock lk(mutex_);
+    if (const Entry* e = depth ? LastWrittenLocked(address, Entry::Depth, any) : nullptr) {
+        TouchLocked(e);
+        if (is(e, depth)) return true;
+    }
+    if (const Entry* e = color ? LastWrittenLocked(address, Entry::Color, any) : nullptr) {
+        TouchLocked(e);
+        for (int c = 0; c < 8; ++c)
+            if (is(e, color[c])) return true;
+    }
+    return false;
+}
+
 bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
-    if (img.pixel.compressed) return false;
+    if (img.pixel.compressed || !MayHoldTarget(img.address)) return false;
     TimedLock lk(mutex_);
     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
     const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
@@ -4877,7 +5253,7 @@ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
 }
 
 bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
-    if (img.pixel.compressed || img.pixel.bytes_per_block != 1) return false;
+    if (img.pixel.compressed || img.pixel.bytes_per_block != 1 || !MayHoldTarget(z_address)) return false;
     TimedLock lk(mutex_);
     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
     const Entry* d = LastWrittenLocked(z_address, Entry::Depth, extent);
@@ -4943,7 +5319,7 @@ bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_
         d->generation = 1;
         d->alloc_bytes = (uint64_t)d->tex.allocatedSize;
         TrackLocked(d, +1);
-        entries_.emplace(dst_addr, d);
+        InsertLocked(d);
     }
     d->generation++;
     *src_out = s->tex;
@@ -5142,7 +5518,7 @@ id<MTLTexture> TextureCache::FindGpuTexture(const ps4gnm_capture::GpuTextureId& 
     TouchLocked(e);
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
-    entries_.emplace(e->address, e);
+    InsertLocked(e);
     return e->tex;
 }
 
@@ -5303,6 +5679,7 @@ void TextureCache::NoteBufferWrite(uint64_t addr, uint64_t size, uint64_t epoch,
 }
 
 void TextureCache::NoteWriteSite(uint64_t address, id<MTLTexture> tex, uint64_t seq) {
+    if (!MayHoldTarget(address)) return;
     TimedLock lk(mutex_);
     auto range = entries_.equal_range(address);
     for (auto it = range.first; it != range.second; ++it) {
@@ -5314,8 +5691,8 @@ void TextureCache::NoteWriteSite(uint64_t address, id<MTLTexture> tex, uint64_t 
 }
 
 bool TextureCache::TakeGuestNewer(uint64_t address, id<MTLTexture> tex, GpuUpload* up) {
-    *up = GpuUpload{};
-    if (!GuestNewerCount()) return false;
+    up->tex = nil;
+    if (!GuestNewerCount() || !MayHoldTarget(address)) return false;
     TimedLock lk(mutex_);
     auto range = entries_.equal_range(address);
     for (auto it = range.first; it != range.second; ++it) {
@@ -5439,7 +5816,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
         MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
         if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
             needed |= MTLTextureUsagePixelFormatView;
-        UpgradeEntryUsageLocked(e, needed);
+        if (!UpgradeEntryUsageLocked(e, needed)) return nil;
         if (e->mtl_format == img.pixel.mtl_format) {
             e->generation++;
             GpuWroteLocked(e); // stored to: earlier buffer writes no longer describe it
@@ -5513,7 +5890,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
     stats.rt_created++;
     e->alloc_bytes = (uint64_t)e->tex.allocatedSize;
     TrackLocked(e, +1);
-    entries_.emplace(e->address, e);
+    InsertLocked(e);
     return TouchLocked(e), e->tex;
 }
 

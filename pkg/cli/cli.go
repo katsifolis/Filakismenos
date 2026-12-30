@@ -60,6 +60,12 @@ type Config struct {
 	// the executable before analysis.
 	PatchFile string
 	Patches   []string
+	// SystemModules are decrypted PS4 system libraries (.sprx) to link in place of the host
+	// shims of the same functions.
+	SystemModules []string
+	// Profile is a clang profile (.profdata) the runtime sources are optimized with. It holds
+	// the functions under their path relative to the output directory, as ninja passes it.
+	Profile string
 }
 
 // stringList is a repeatable string flag.
@@ -104,6 +110,9 @@ Options:
       -tso                x86 memory ordering: acquire/release for non-stack guest memory (default: true)
       -patches <xml>      shadPS4-format patch XML to apply to the executable before analysis
       -patch <name>       Name of a patch set in -patches to apply (repeatable)
+      -system-module <f>  Decrypted PS4 system library (.sprx) to link instead of the built-in
+                          replacement of its functions (repeatable)
+      -profile <file>     clang profile (.profdata) to optimize the runtime with (needs ninja)
   -h, -help               Show this help message
 `
 
@@ -120,6 +129,8 @@ func normalizeArgs(args []string) ([]string, []string) {
 		"-app-dir": true, "--app-dir": true,
 		"-patches": true, "--patches": true,
 		"-patch": true, "--patch": true,
+		"-system-module": true, "--system-module": true,
+		"-profile": true, "--profile": true,
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -186,6 +197,8 @@ func ParseArgs(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.JSON, "json", false, "Emit progress as JSON lines on stdout")
 	fs.StringVar(&cfg.PatchFile, "patches", "", "shadPS4-format patch XML applied before analysis")
 	fs.Var((*stringList)(&cfg.Patches), "patch", "Name of a patch set to apply (repeatable)")
+	fs.Var((*stringList)(&cfg.SystemModules), "system-module", "Decrypted PS4 system library to link (repeatable)")
+	fs.StringVar(&cfg.Profile, "profile", "", "clang profile to optimize the runtime with")
 	fs.BoolVar(&cfg.Verbose, "verbose", cfg.Verbose, "Verbose logging")
 	fs.BoolVar(&cfg.Verbose, "v", cfg.Verbose, "Verbose logging (short)")
 	fs.BoolVar(&help, "help", false, "Show help message")
@@ -282,6 +295,18 @@ func ParseArgs(args []string) (*Config, error) {
 	}
 	if cfg.PatchFile != "" && len(cfg.Patches) == 0 {
 		return nil, errors.New("-patches needs at least one -patch <name>")
+	}
+
+	if cfg.Profile != "" {
+		// clang runs in the output directory
+		abs, err := filepath.Abs(cfg.Profile)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return nil, fmt.Errorf("-profile: %w", err)
+		}
+		cfg.Profile = abs
 	}
 
 	return cfg, nil
@@ -634,7 +659,7 @@ func Execute(args []string) (err error) {
 		}
 		logf("[ps4-recomp] [4/4] Compiling native ARM64 binary with clang (-O%s%s, %d workers)...\n",
 			cfg.OptLevel, debugNote, cfg.Jobs)
-		if err := compileParallel(ctx, cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Jobs, cfg.OptLevel, cfg.Asan, cfg.Debug, func(done, total int64) {
+		if err := compileParallel(ctx, cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Jobs, cfg.OptLevel, cfg.Profile, cfg.Asan, cfg.Debug, func(done, total int64) {
 			ev.Progress("compile", done, total, "files", "compiling")
 		}); err != nil {
 			return fmt.Errorf("compilation failed: %w", err)
@@ -660,7 +685,7 @@ func Execute(args []string) (err error) {
 		}
 	} else {
 		logln("[ps4-recomp] [4/4] Clang compilation skipped (--compile=false). Generating build.ninja...")
-		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.OptLevel, cfg.Asan, cfg.Debug); err != nil {
+		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.OptLevel, cfg.Profile, cfg.Asan, cfg.Debug); err != nil {
 			logf("             Warning: failed to generate build.ninja: %v\n", err)
 		} else {
 			logf("             Generated %s\n", filepath.Join(cfg.OutDir, "build.ninja"))
@@ -692,7 +717,7 @@ func finishBuild(ctx context.Context, ev *events.Writer, cfg *Config, targetBin,
 	return nil
 }
 
-func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel string, asan, debug bool) error {
+func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel, profile string, asan, debug bool) error {
 	ftCflags, ftLibs := findFreeType()
 	ffCflags, ffLibs := findFFmpeg()
 
@@ -737,34 +762,35 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 		cflags = append(darwinFlags, cflags...)
 	}
 
-	fmt.Fprintf(&sb, "cflags = %s\n\n", ninjaShellArgs(append(cflags, incFlags...)))
+	fmt.Fprintf(&sb, "cflags = %s\n", ninjaShellArgs(append(cflags, incFlags...)))
+	sb.WriteString("profile =\n\n") // set per runtime source with --profile
 
 	sb.WriteString("rule compile_c\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -c $in -o $out\n")
+	sb.WriteString("  command = clang -MD -MF $out.d $cflags $profile -c $in -o $out\n")
 	sb.WriteString("  depfile = $out.d\n")
 	sb.WriteString("  deps = gcc\n")
 	sb.WriteString("  description = CC $in\n\n")
 
 	sb.WriteString("rule compile_s\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -c $in -o $out\n")
+	sb.WriteString("  command = clang -MD -MF $out.d $cflags $profile -c $in -o $out\n")
 	sb.WriteString("  depfile = $out.d\n")
 	sb.WriteString("  deps = gcc\n")
 	sb.WriteString("  description = AS $in\n\n")
 
 	sb.WriteString("rule compile_m\n")
-	sb.WriteString("  command = clang -MD -MF $out.d $cflags -fobjc-arc -c $in -o $out\n")
+	sb.WriteString("  command = clang -MD -MF $out.d $cflags $profile -fobjc-arc -c $in -o $out\n")
 	sb.WriteString("  depfile = $out.d\n")
 	sb.WriteString("  deps = gcc\n")
 	sb.WriteString("  description = OBJC $in\n\n")
 
 	sb.WriteString("rule compile_mm\n")
-	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags -fobjc-arc -std=c++17 -c $in -o $out\n")
+	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags $profile -fobjc-arc -std=c++17 -c $in -o $out\n")
 	sb.WriteString("  depfile = $out.d\n")
 	sb.WriteString("  deps = gcc\n")
 	sb.WriteString("  description = OBJCXX $in\n\n")
 
 	sb.WriteString("rule compile_cpp\n")
-	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags -std=c++17 -c $in -o $out\n")
+	sb.WriteString("  command = clang++ -MD -MF $out.d $cflags $profile -std=c++17 -c $in -o $out\n")
 	sb.WriteString("  depfile = $out.d\n")
 	sb.WriteString("  deps = gcc\n")
 	sb.WriteString("  description = CXX $in\n\n")
@@ -831,6 +857,11 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 			rule = "compile_cpp"
 		}
 		fmt.Fprintf(&sb, "build %s: %s %s\n", ninjaEscape(objFile), rule, ninjaEscape(relCFile))
+		if profile != "" && strings.HasPrefix(relCFile, "runtime/") {
+			// -Wbackend-plugin names the functions whose profile is stale
+			fmt.Fprintf(&sb, "  profile = %s\n", ninjaShellArgs([]string{"-fprofile-use=" + profile,
+				"-Wno-profile-instr-unprofiled", "-Wno-profile-instr-out-of-date", "-Wbackend-plugin"}))
+		}
 	}
 
 	relTargetBin, err := filepath.Rel(outDir, targetBin)
@@ -946,7 +977,7 @@ func ninjaLinkBuild(target string, objs, libs []string) string {
 // compileParallel compiles cFiles and links targetBin. progress, when non-nil, is called with
 // the number of files compiled so far and the total, as files complete. When ctx ends, the
 // running ninja or clang process groups are stopped and errBuildCancelled is returned.
-func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel string, asan, debug bool, progress func(done, total int64)) error {
+func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel, profile string, asan, debug bool, progress func(done, total int64)) error {
 	ftCflags, ftLibs := findFreeType()
 	if len(ftCflags)+len(ftLibs) == 0 {
 		logln("             FreeType: not found")
@@ -962,7 +993,7 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	// Try building with Ninja first if available
 	if ninjaPath := findNinja(); ninjaPath != "" {
 		logf("             ninja: %s\n", ninjaPath)
-		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, asan, debug); err != nil {
+		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, profile, asan, debug); err != nil {
 			logf("             ninja: cannot write build.ninja (%v); compiling with clang directly\n", err)
 		} else {
 			err := runNinja(ctx, ninjaPath, outDir, numWorkers, progress)
@@ -973,6 +1004,9 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 		}
 	} else {
 		logln("             ninja: not found; compiling with clang directly")
+	}
+	if profile != "" {
+		logln("             Warning: -profile needs ninja, compiling without it")
 	}
 	total := int64(len(cFiles))
 	var finished atomic.Int64
@@ -1216,6 +1250,9 @@ func loadCompanionModules(cfg *Config, main *elfloader.LoadedELF) ([]emitter.Gue
 		}
 		logf("             Referenced module %s was not found for AOT linking\n", name)
 	}
+	for _, path := range cfg.SystemModules {
+		refs = append(refs, elfloader.ModuleRef{Path: path, System: true})
+	}
 	if len(refs) == 0 {
 		return nil, nil
 	}
@@ -1228,13 +1265,27 @@ func loadCompanionModules(cfg *Config, main *elfloader.LoadedELF) ([]emitter.Gue
 	for _, ref := range refs {
 		mod, err := elfloader.LoadELF(ref.Path)
 		if err != nil {
+			if ref.System {
+				return nil, fmt.Errorf("failed to load system module %s: %w", ref.Path, err)
+			}
 			logf("             Skipping module %s: %v\n", filepath.Base(ref.Path), err)
 			continue
 		}
+		bias := uint64(0)
 		if elfloader.Overlaps(main, mod) {
-			if err := mod.ApplyBias(nextBase - mod.MinVAddr); err != nil {
+			bias = nextBase - mod.MinVAddr
+			if err := mod.ApplyBias(bias); err != nil {
 				return nil, fmt.Errorf("failed to relocate module %s: %w", filepath.Base(ref.Path), err)
 			}
+		}
+		if ref.System {
+			// DT_INIT runs the constructors and the module_start of the library. It is usually at
+			// address 0 of the file, which InitArray cannot tell from "no function".
+			mod.InitArray = nil
+			if start, ok := mod.DynamicTags[elfloader.DT_INIT]; ok {
+				mod.InitArray = []uint64{start + bias}
+			}
+			main.PreferGuest(mod.ExportedFunctions())
 		}
 		for _, p := range elfloader.AddTLSModule(main, mod) {
 			fmt.Fprintf(os.Stderr, "             Warning: %s\n", p)

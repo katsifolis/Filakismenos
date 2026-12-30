@@ -70,9 +70,53 @@ static id<MTLRenderPipelineState> Pipeline(id<MTLDevice> dev, id<MTLFunction> vs
 
 static void Done(void* ctx, const GnmCompletion&) { static_cast<std::atomic<int>*>(ctx)->store(1); }
 
+// Exercise the ordering of GPU-written indirect arguments and copies in one encoder.
+static void MixedCompute(Metal4Backend& be) {
+    id<MTLDevice> dev = be.Device();
+    auto fn = Function(dev, @"kernel void inc(device uint* a [[buffer(0)]], uint i [[thread_position_in_grid]])"
+                             " { a[i]++; }", @"inc");
+    auto pso = [dev newComputePipelineStateWithFunction:fn error:nil];
+    Check(pso != nil, "increment pipeline");
+    auto buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    be.MakeResident(buf, GnmResidencyClass::Builtin);
+    const auto start = be.ComputeEncoderBarriers();
+    const auto sync = [&] { be.Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers); };
+    const MTLSize one = MTLSizeMake(1, 1, 1);
+    be.BeginCmd(GnmCmdTarget::Main, @"mixed compute", false);
+    be.UseTarget(GnmCmdTarget::Main);
+    be.BeginCompute(false);
+    sync();
+    be.FillBuffer(buf, 0, 256, 0);
+    be.SetComputePipeline(pso);
+    be.BindBuffer(GnmStage::Compute, 0, buf, 0);
+    be.ProfileNextDispatch(0x1000);
+    be.Dispatch(MTLSizeMake(3, 1, 1), one);
+    sync();
+    sync();
+    be.BindBuffer(GnmStage::Compute, 0, buf, 64);
+    be.ProfileNextDispatch(0x1000);
+    be.DispatchIndirect(buf, 0, one);
+    sync();
+    be.CopyBuffer(buf, 64, buf, 128, 4);
+    be.BindBuffer(GnmStage::Compute, 0, buf, 128);
+    be.ProfileNextDispatch(0x2000);
+    be.DispatchThreads(one, one);
+    sync();
+    be.EndEncoder();
+    std::atomic<int> done{0};
+    be.Commit(3, Done, &done);
+    for (int i = 0; i < 5000 && !done.load(); ++i) usleep(1000);
+    Check(done.load() && ((uint32_t*)buf.contents)[32] == 2, "indirect dispatch and copy ordered");
+    if (getenv("PS4_GNM_SHADER_TIMES")) be.PrintEncoderTimes(1);
+    const char* full = getenv("PS4_GNM_MTL4_FULL_BARRIERS");
+    const unsigned expected = full && !strcmp(full, "1") ? 5 : 4;
+    Check(be.ComputeEncoderBarriers() - start == expected, "dependent transitions and optional final barrier");
+}
+
 // The target after one pass of the draws `rec`; out_*: what the kernel wrote.
 static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPipelineState> capture,
-                id<MTLRenderPipelineState> expand, const gcn_rectlist_msl& m, const char* name) {
+                id<MTLRenderPipelineState> expand, id<MTLRenderPipelineState> indexed,
+                const gcn_rectlist_msl& m, const char* name) {
     id<MTLDevice> dev = be.Device();
     constexpr uint32_t kDraws = 5;
     // {vertices, instances, start vertex, start instance}
@@ -85,7 +129,11 @@ static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPi
     };
     static const uint32_t flags[kDraws] = {0, 2, 0, 0, 0};
     id<MTLBuffer> recs = [dev newBufferWithBytes:rec length:sizeof(rec) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> args = [dev newBufferWithLength:kDraws * 256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> args = [dev newBufferWithLength:(kDraws + 1) * 256 options:MTLResourceStorageModeShared];
+    const uint16_t indices[] = {0, 1, 2, 2, 1, 3};
+    const uint32_t record[] = {6, 1, 0, 1, 2};
+    auto ib = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    auto source = [dev newBufferWithBytes:record length:sizeof(record) options:MTLResourceStorageModeShared];
     id<MTLBuffer> overflow = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
     memset(overflow.contents, 0, 4);
     id<MTLBuffer> verts = [dev newBufferWithLength:m.vertex_stride * 256 options:MTLResourceStorageModePrivate];
@@ -94,11 +142,14 @@ static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPi
     td.usage = MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModeShared;
     id<MTLTexture> rt = [dev newTextureWithDescriptor:td];
-    for (id<MTLBuffer> b : {recs, args, overflow, verts}) be.MakeResident(b, GnmResidencyClass::Builtin);
+    for (id<MTLBuffer> b : {recs, args, overflow, verts, ib, source}) be.MakeResident(b, GnmResidencyClass::Builtin);
     be.MakeResident(rt, GnmResidencyClass::Texture);
 
     be.BeginCmd(GnmCmdTarget::Main, @"indirect RectList test", false);
     be.UseTarget(GnmCmdTarget::Main);
+    be.BeginCopies();
+    be.CopyBuffer(source, 0, args, kDraws * 256, sizeof(record));
+    be.EndEncoder();
     be.BeginCompute(false);
     be.SetComputePipeline(prep);
     for (uint32_t i = 0; i < kDraws; ++i) {
@@ -116,6 +167,9 @@ static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPi
     pass.color[0].load = GnmLoad::Clear;
     pass.clear_color[0] = MTLClearColorMake(0, 0, 0, 1);
     Check(be.BeginRender(pass), "render pass");
+    // The test capture vertex shader declares push_data at buffer 0.
+    const gcn_push_data push{};
+    be.BindBytes(GnmStage::Vertex, 0, &push, sizeof(push));
     GnmFixedState fx;
     fx.vp = MTLViewport{0, 0, kSize, kSize, 0, 1};
     fx.sc = MTLScissorRect{0, 0, kSize, kSize};
@@ -136,11 +190,21 @@ static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPi
         b.args_off = i * 256;
         ps4gnm_rect::Encode(be, capture, expand, ps4gnm_rect::Geometry{}, b);
     }
+    GnmDraw draw;
+    draw.kind = GnmDrawKind::IndexedIndirect;
+    draw.index_buffer = ib;
+    draw.index_length = sizeof(indices);
+    draw.indirect_buffer = args;
+    draw.indirect_offset = kDraws * 256;
+    be.SetRenderPipeline(indexed);
+    be.BindBytes(GnmStage::Vertex, 0, &push, sizeof(push));
+    be.Draw(draw);
     be.EndEncoder();
     std::atomic<int> done{0};
     be.Commit(3, Done, &done);
     for (int i = 0; i < 5000 && !done.load(); ++i) usleep(1000);
     Check(done.load() == 1, "the command buffer completes");
+    be.PrintEncoderTimes(1);
 
     const auto* r = [&](uint32_t i) {
         return reinterpret_cast<const ps4gnm_rect::IndirectRecord*>((const char*)args.contents + i * 256);
@@ -154,7 +218,7 @@ static void Run(GnmBackend& be, id<MTLComputePipelineState> prep, id<MTLRenderPi
     for (uint32_t y = 0; y < kSize; ++y)
         for (uint32_t x = 0; x < kSize; ++x) {
             const uint32_t col = x / (kSize / 4);
-            const bool want = col == 0 || col == 2;
+            const bool want = col == 0 || col == 2 || col == 3;
             if ((px[(y * kSize + x) * 4] == 255) != want) {
                 fprintf(stderr, "FAIL: %s: pixel %u, %u is %s\n", name, x, y, want ? "not drawn" : "drawn");
                 exit(1);
@@ -410,6 +474,7 @@ int main(int argc, char** argv) {
         if (has4) RunTriPrep(m4, util.tri_prep, "Metal 4");
         else printf("Metal 4 part skipped: %s\n", why.c_str());
         if (prep_only) {
+            if (has4) MixedCompute(m4);
             puts("indirect RectList: preparation, recycled records; per-vertex parameter preparation");
             return 0;
         }
@@ -439,8 +504,21 @@ int main(int argc, char** argv) {
         id<MTLFunction> fs = Function(dev, @"fragment float4 fs() { return float4(1); }", @"fs");
         id<MTLRenderPipelineState> capture = Pipeline(dev, Function(dev, @(m.capture_msl), @"main0"), nil);
         id<MTLRenderPipelineState> expand = Pipeline(dev, Function(dev, @(m.expand_msl), @"main0"), fs);
-        Run(m3, util.rect_prep, capture, expand, m, "Metal 3");
-        if (has4) Run(m4, util.rect_prep, capture, expand, m, "Metal 4");
+        // Add both SGPRs to the local instance ID. The GPU-written record selects column 1 + 2.
+        uint32_t code[2 + sizeof(kVs) / 4] = {0x4A060600u, 0x4A060601u}; // v_add_i32 v3, vcc, s0/s1, v3
+        memcpy(code + 2, kVs, sizeof(kVs));
+        d.code = code;
+        d.code_size = sizeof(code);
+        rt.num_user_data = 2;
+        rt.vs_sw.is_indirect = true;
+        rt.vs_sw.vertex_sgpr_offset = 0x4c;
+        rt.vs_sw.instance_sgpr_offset = 0x4d;
+        gcn_shader* ivs = nullptr;
+        Check(gcn_compile(&d, &ivs, err, sizeof(err)) == GCN_OK, "indirect SGPR translation");
+        auto indexed = Pipeline(dev, Function(dev, @(gcn_shader_msl(ivs)), @"main0"), fs);
+        gcn_shader_destroy(ivs);
+        Run(m3, util.rect_prep, capture, expand, indexed, m, "Metal 3");
+        if (has4) Run(m4, util.rect_prep, capture, expand, indexed, m, "Metal 4");
         gcn_rectlist_msl_free(&m);
         gcn_shader_destroy(vs);
     }

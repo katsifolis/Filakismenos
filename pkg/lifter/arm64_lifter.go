@@ -198,6 +198,9 @@ type Arm64Lifter struct {
 	cpol carryPol
 	// noTSO turns off acquire/release for non-stack guest memory (see arm64_lifter_tso.go).
 	noTSO bool
+	// outOfLine collects the rare forms of ordered accesses in slowPaths (SetOutOfLine).
+	outOfLine bool
+	slowPaths []string
 	// textCache memoizes the x86 text of instructions for the assembly comments. The same
 	// encoding repeats throughout a module and x86asm's formatting is expensive. x86asm's
 	// argument types (Reg, Mem, Rel, Imm) are all comparable, so Inst is a valid map key.
@@ -642,12 +645,12 @@ func computeEffAddr(mem x86asm.Mem, nextPC uint64, targetReg string) []string {
 		return lines
 	}
 
-	// 3. Base register
-	hasBase := false
+	// 3. Base register. sum names the register that holds the address so far: the base register
+	// itself until something is added, so that the first addition needs no copy.
+	sum := ""
 	if mem.Base != 0 {
 		if armReg, ok := arm64RegMap[mem.Base]; ok {
-			lines = append(lines, "    mov "+targetReg+", "+armReg.X)
-			hasBase = true
+			sum = armReg.X
 		}
 	}
 
@@ -663,41 +666,43 @@ func computeEffAddr(mem x86asm.Mem, nextPC uint64, targetReg string) []string {
 			case 8:
 				shift = 3
 			}
-			if hasBase {
+			if sum != "" {
 				if shift > 0 {
-					lines = append(lines, "    add "+targetReg+", "+targetReg+", "+armIdx.X+", lsl #"+itoa(int64(shift)))
+					lines = append(lines, "    add "+targetReg+", "+sum+", "+armIdx.X+", lsl #"+itoa(int64(shift)))
 				} else {
-					lines = append(lines, "    add "+targetReg+", "+targetReg+", "+armIdx.X)
+					lines = append(lines, "    add "+targetReg+", "+sum+", "+armIdx.X)
 				}
+				sum = targetReg
+			} else if shift > 0 {
+				lines = append(lines, "    lsl "+targetReg+", "+armIdx.X+", #"+itoa(int64(shift)))
+				sum = targetReg
 			} else {
-				if shift > 0 {
-					lines = append(lines, "    lsl "+targetReg+", "+armIdx.X+", #"+itoa(int64(shift)))
-				} else {
-					lines = append(lines, "    mov "+targetReg+", "+armIdx.X)
-				}
-				hasBase = true
+				sum = armIdx.X
 			}
 		}
 	}
 
-	if !hasBase {
+	if sum == "" {
 		lines = append(lines, "    mov "+targetReg+", #0")
+		sum = targetReg
 	}
 
 	// 5. Displacement
 	if disp != 0 {
 		if disp > 0 && disp <= 4095 {
-			lines = append(lines, "    add "+targetReg+", "+targetReg+", #"+itoa(disp))
+			lines = append(lines, "    add "+targetReg+", "+sum+", #"+itoa(disp))
 		} else if disp < 0 && -disp <= 4095 {
-			lines = append(lines, "    sub "+targetReg+", "+targetReg+", #"+itoa(-disp))
+			lines = append(lines, "    sub "+targetReg+", "+sum+", #"+itoa(-disp))
 		} else {
 			scratch := "x7"
 			if targetReg == "x7" {
 				scratch = "x6"
 			}
 			lines = append(lines, loadImm64(scratch, uint64(disp))...)
-			lines = append(lines, "    add "+targetReg+", "+targetReg+", "+scratch)
+			lines = append(lines, "    add "+targetReg+", "+sum+", "+scratch)
 		}
+	} else if sum != targetReg {
+		lines = append(lines, "    mov "+targetReg+", "+sum)
 	}
 
 	return lines
@@ -856,9 +861,16 @@ func (l *Arm64Lifter) LiftInstructionToBuf(inst disasm.Instruction, nextPC uint6
 		l.cpol = carrySub
 	}
 	if err == nil {
-		lines = fixUpperHalves(inst.Inst, lines, start, fn != nil && fn.UsesYmm)
+		ymmFn := fn != nil && fn.UsesYmm
+		// The YMM upper halves (v16-v31) nothing reads after inst.
+		dead := uint32(inst.YmmDead()) << 16
+		if fn != nil && !ymmFn {
+			dead = 0xffff0000
+		}
+		lines = dropDeadVecWrites(lines, start, dead)
+		lines = fixUpperHalves(inst.Inst, lines, start, ymmFn, dead)
 		if !l.noTSO {
-			lines = l.applyTSO(inst, lines, start)
+			lines = l.applyTSO(inst, nextPC, lines, start)
 		}
 	}
 	return lines, err
@@ -985,10 +997,12 @@ func vecArg0IsSource(op x86asm.Op) bool {
 //  2. In a function with YMM code (ymmFn), every v16-v31 register the lowering touches other
 //     than the upper halves it legitimately reads or writes is saved and restored around it.
 //     The legitimate ones are those of its YMM operands and, for a VEX instruction, the upper
-//     half of its XMM destination (VEX.128 zeroes it). In functions without YMM instructions no
-//     upper half is live (YMM registers are caller-saved), so the scratch use is harmless.
+//     half of its XMM destination (VEX.128 zeroes it). An upper half in dead (bit n for vn) is
+//     not read after the instruction: it needs no saving, and scratch registers move there. In
+//     functions without YMM instructions no upper half is live (YMM registers are caller-saved),
+//     so the scratch use is harmless.
 //     Restoring also makes legacy SSE instructions keep their destination's upper half.
-func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool) []string {
+func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool, dead uint32) []string {
 	body := lines[start:]
 	var opnd, scratch uint32
 	for _, ln := range body {
@@ -1024,20 +1038,26 @@ func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool) []s
 		if r >= x86asm.Y0 && r <= x86asm.Y15 {
 			legit |= 1 << (16 + uint(r-x86asm.Y0))
 		} else if i == 0 && vex && !vecArg0IsSource(inst.Op) && r >= x86asm.X0 && r <= x86asm.X15 {
-			legit |= 1 << (16 + uint(r-x86asm.X0))
+			legit |= 1 << (16 + uint(r-x86asm.X0)) &^ dead
 		}
 	}
 	// 1. Rename scratch registers that collide with an operand's upper half (whether or not
-	// the lowering refers to that upper half), then resolve the placeholders.
+	// the lowering refers to that upper half) and those that would have to be saved while a
+	// dead upper half is free, then resolve the placeholders.
 	reserved := opnd | legit
 	rename := map[int]int{}
 	free := ^(reserved | scratch) & 0xffff0000
 	for n := 16; n < 32; n++ {
-		if scratch&reserved&(1<<uint(n)) == 0 {
+		bit := uint32(1) << uint(n)
+		if scratch&bit == 0 || reserved&bit == 0 && dead&bit != 0 {
 			continue
 		}
+		to := free & dead
+		if to == 0 && reserved&bit != 0 {
+			to = free
+		}
 		for m := 31; m >= 16; m-- {
-			if free&(1<<uint(m)) != 0 {
+			if to&(1<<uint(m)) != 0 {
 				free &^= 1 << uint(m)
 				rename[n] = m
 				scratch = scratch&^(1<<uint(n)) | 1<<uint(m)
@@ -1070,7 +1090,7 @@ func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool) []s
 			return lines // control leaves the instruction: no single restore point
 		}
 	}
-	spill := (scratch | opnd) &^ legit
+	spill := (scratch | opnd) &^ (legit | dead)
 	if spill == 0 {
 		return lines
 	}
@@ -1196,7 +1216,11 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		if mem.Base == x86asm.EIP {
 			mem.Base = x86asm.RIP
 		}
-		lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
+		ea := computeEffAddr(mem, nextPC, "x16")
+		if (desc.Size == 4 || desc.Size == 8 && inst.Inst.AddrSize != 32) && retargetLea(ea, desc) {
+			return append(lines, ea...), nil
+		}
+		lines = append(lines, ea...)
 		// With addr32 the address is (base + index*scale + disp) mod 2^32: the low 32 bits of
 		// the 64-bit sum, whatever the upper halves of the registers hold.
 		if inst.Inst.AddrSize == 32 && desc.Size == 8 {

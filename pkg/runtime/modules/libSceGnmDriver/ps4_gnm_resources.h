@@ -50,6 +50,18 @@ namespace ps4gnm {
 
 // Keep encoded texels intact when copying a level between UNORM and sRGB views.
 id<MTLTexture> MipCopySourceView(id<MTLTexture> src, MTLPixelFormat format, uint32_t array_slices = 0);
+bool ViewNeedsPixelFormatUsage(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt);
+struct CompMapping;
+// The format of a sampled view of a target of format `base_fmt` through a T# of `view_fmt`, and the swizzle that goes
+// with it. An RGBA8 view of a BGRA8 target (or the reverse) reads the same bytes in the target's own component order
+// with red and blue exchanged in the swizzle, and sRGB decoding and filtering treat the two alike: the
+// same values. That view needs no PixelFormatView usage, which turns off the lossless compression of the
+// target (every store and every read of it then moves the whole surface). Not for storage images: Metal
+// writes through no swizzle.
+MTLPixelFormat SampledViewFormat(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt, CompMapping* swizzle);
+inline bool SampledViewNeedsPixelFormatUsage(MTLPixelFormat base_fmt, MTLPixelFormat view_fmt) {
+    return ViewNeedsPixelFormatUsage(base_fmt, SampledViewFormat(base_fmt, view_fmt, nullptr));
+}
 
 // Table 8.13 Data and Image Formats [Sea Islands Series Instruction Set Architecture]
 // (CB_COLORn_INFO.FORMAT uses the same numbering for the color formats.)
@@ -401,6 +413,16 @@ struct ImageDesc {
     uint32_t NumViewLayers(bool is_array) const;
 };
 bool DecodeImage(const uint32_t* dwords, uint32_t num_dwords, ImageDesc* out);
+// The calling thread's copy of a decoded T# (a function of the dwords alone), valid until the
+// thread decodes its next one.
+struct DecodedImage {
+    uint32_t raw[8];
+    uint32_t n;                // num_dwords
+    bool used = false, ok;     // ok: DecodeImage's result
+    uint64_t guest_bytes;      // for the renderer (ApproxImageBytes), 0: not computed yet
+    ImageDesc desc;
+};
+DecodedImage& DecodeImageCached(const uint32_t* dwords, uint32_t num_dwords);
 // A store to mip level N of a chain: the renderer keeps every level as a GPU texture of its own at the
 // level's address. Turns `img` into the one-level image of its base level; other images stay as they are.
 void SelectMipLevel(ImageDesc* img);
@@ -732,7 +754,7 @@ struct RenderState {
     float blend_constants[4] = {0, 0, 0, 0};
     DepthTarget depth;
     DepthStencilState ds;
-    Viewport viewports[kNumViewports];
+    Viewport viewports[kNumViewports];   // [num_viewports..] unspecified ([0] is set without viewports)
     ScissorRect scissors[kNumViewports];
     uint32_t num_viewports = 0;
     ScissorRect scissor;         // combined screen/window/generic scissor
@@ -758,6 +780,32 @@ uint64_t HtileSliceBytes(uint32_t pitch, uint32_t height, uint32_t pipes, bool l
 // the metadata layout is not known for.
 uint64_t DepthHtileSliceBytes(const DepthTarget& d, bool neo_mode);
 void DecodeRenderState(const uint32_t* regs, RenderState* out);
+
+// Decodes like DecodeRenderState (plus the extent hints, width | height << 16), but only the parts whose
+// registers differ from the previous call's: most draws change no register of the state. The registers
+// are compared with a copy, so it does not matter what wrote them (SET_*_REG, CLEAR_STATE, the CP
+// itself), and nothing else enters the decode: no guest memory, no mode. `out` is written whole, up to
+// the unused viewports. Not synchronized: one caller at a time.
+class RenderStateDecoder {
+public:
+    // written: the blocks of 16 context registers (bit n: 0xA000 + 16 n) that may differ from the last call's.
+    void Decode(const uint32_t* regs, const uint32_t cb_extent[kNumColorBuffers], uint32_t db_extent,
+                RenderState* out, uint64_t written = ~0ull);
+    // Two states decoded at the same generation have equal color, blend, depth and ds (every field).
+    uint64_t TargetsGeneration() const { return targets_gen_; }
+
+private:
+    static constexpr uint32_t kTargetKey = 18;
+    uint32_t target_regs_[132] = {}, depth_regs_[20] = {}, raster_regs_[148] = {};
+    uint32_t cb_extent_[kNumColorBuffers] = {};
+    uint32_t target_key_[kNumColorBuffers][kTargetKey] = {}; // the registers of one target
+    bool first_ = true, unset_scissor_ = false;
+    uint32_t db_extent_ = 0;
+    uint64_t targets_gen_ = 0;
+    RenderState rs_; // before ApplyUnsetScissor, without the plain fields and the depth extent hint
+};
+// Self-check: the first field two decodes differ in, nullptr if none.
+const char* RenderStateDifference(const RenderState& a, const RenderState& b);
 void PrintRenderState(const RenderState& rs, FILE* f, bool verbose = false);
 
 #ifdef __OBJC__
@@ -799,6 +847,8 @@ bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_
 
 #ifdef __OBJC__
 class TextureCache {
+    struct Entry;
+
 public:
     TextureCache(id<MTLDevice> device, id<MTLCommandQueue> queue, uint8_t* mem_base, uint64_t mem_size);
     ~TextureCache();
@@ -806,7 +856,7 @@ public:
     // Sampled texture for a T#. Uploads (detiles) on first use or after invalidation. If the
     // address belongs to a GPU-written render target with the same layout, the RT texture is
     // returned (viewed with the T# format/swizzle when bit compatible). Returns nil on failure.
-    id<MTLTexture> GetTexture(const ImageDesc& img);
+    id<MTLTexture> GetTexture(const ImageDesc& img, bool async_read = false);
 
     // GPU upload of a sampled texture whose guest memory is written by GPU work that has not
     // completed yet (the CPU cannot read it). GetTextureForGpuUpload finds/creates the texture
@@ -830,6 +880,15 @@ public:
     // is left to do.
     id<MTLTexture> GetTextureForGpuRefresh(const ImageDesc& img, uint64_t upload_epoch, uint64_t min_bytes,
                                            GpuUpload* up);
+    // The texture GetTexture and GetTextureForGpuRefresh return for a T# they were asked for before, when
+    // there is nothing to check or upload for it: the submission's digest check of the texture is done, no
+    // write was reported since, it is not linear (those are uploaded at every lookup) and no GPU-owned
+    // surface is at the address. nil: ask them.
+    id<MTLTexture> FindCurrent(const ImageDesc& img) const;
+    // The contents of the sampled texture `tex` at `address`: a number no other upload of the cache has. Such
+    // a texture changes only by uploads (shaders can only read it), so the same number means the same
+    // texels. 0: not a sampled texture there (a GPU-owned surface, which changes without an upload).
+    uint64_t SampledContents(uint64_t address, id<MTLTexture> tex) const;
     // A texture handed out for a GPU upload whose copy could not be encoded: stale again, so
     // the next GetTexture uploads it on the CPU.
     void MarkStale(uint64_t address, id<MTLTexture> tex);
@@ -843,12 +902,15 @@ public:
     // destination); false for a bind that only reads it (a resolve source). Only a write makes the
     // surface the last written at its address (LastWrittenLocked).
     id<MTLTexture> GetColorTarget(const ColorTarget& cb, bool load_from_guest = true, bool written = true,
-                                  bool guest_write_pending = false, id<MTLTexture>* grown_from = nullptr);
+                                  bool guest_write_pending = false, id<MTLTexture>* grown_from = nullptr,
+                                  bool format_view = false);
     // One texture per depth surface: views of later slices grow it to a larger 2D array, and the
     // texture it replaced is returned in *grown_from so the caller can copy its slices over.
     // The replaced texture is also queued for TakeRetired.
     // written: the pass writes depth or stencil (false: a depth/stencil test only).
-    id<MTLTexture> GetDepthTarget(const DepthTarget& db, id<MTLTexture>* grown_from = nullptr, bool written = true);
+    // grow false: nil instead of a larger array in place of one with fewer slices.
+    id<MTLTexture> GetDepthTarget(const DepthTarget& db, id<MTLTexture>* grown_from = nullptr, bool written = true,
+                                  bool grow = true);
     // The GPU-owned surface `tex` at `address` gets every byte of guest [lo, hi) written by the open
     // command buffer (a clear of that range). Only such exactly known writes let a surface supersede
     // older ones (EvictSuperseded); a draw's pixels, or a storage image's stores, are not known.
@@ -863,7 +925,7 @@ public:
     void InvalidateRange(uint64_t addr, uint64_t size, bool include_render_targets = false,
                          uint64_t write_epoch = ~0ull);
     // InvalidateRange(addr, size, false, epoch) for every range of a retired command buffer,
-    // under one lock and one pass over the textures (the ranges are sorted in place).
+    // under one lock (the ranges are sorted in place).
     struct WriteRange {
         uint64_t addr, size, epoch;
     };
@@ -927,6 +989,25 @@ public:
     bool ReadTextureBGRA8(id<MTLTexture> tex, DataFormat dfmt, NumberFormat nfmt, CompMapping swz,
                           std::vector<uint8_t>* out);
 
+    // False: no GPU-owned entry starts at `address` and MarkAddress was never called for it, so a lookup
+    // of either by this address finds nothing. True may be a hash collision: do the lookup. No lock: a
+    // GPU-owned entry is counted from before it is in entries_ until after it left (InsertLocked,
+    // RemoveGpuLocked), so a caller ordered after an insertion (all of them hold the encoder's state)
+    // sees it, and no texture replacement or resize ever makes the count drop in between.
+    bool MayHoldTarget(uint64_t address) const {
+        if (address_counts_[AddressSlot(address)].load(std::memory_order_acquire)) return true;
+        if (check_addresses_) CheckNoTarget(address);
+        return false;
+    }
+    // Another table of the caller, keyed by guest address, got this address (once per new key; never
+    // taken back).
+    void MarkAddress(uint64_t address) { CountAddress(address, 1); }
+    // While it stays the same, a T# FindCurrent found is still current, in the same texture, and stamped with
+    // the use a lookup would stamp now: it changes with every submission or write that may void a sampled
+    // texture, when one is dropped or replaced, with the GPU-owned and marked addresses, and in SetUse.
+    uint64_t LookupVersion() const { return lookup_version_.load(std::memory_order_acquire); }
+    void VoidLookups() { lookup_version_.fetch_add(1, std::memory_order_release); }
+
     // Lookup only (no creation)
     id<MTLTexture> FindColorTarget(uint64_t address) const;
     // Color target at an address with the given size (several surfaces of different sizes can
@@ -952,9 +1033,25 @@ public:
     // The same for an image at the stencil address of the depth target at z_address: an 8-bit image
     // that fits it. The address alone says nothing: the game reuses that memory.
     bool StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const;
+    // Whether the surface FindDepthTarget (depth not nil) or FindColorTarget (color: 8 textures, nil where
+    // none is bound; or nullptr) finds at the address is one of these attachments, or the texture one of
+    // them is a view of.
+    bool IsAttachment(uint64_t address, __unsafe_unretained id<MTLTexture> depth, const __unsafe_unretained id<MTLTexture>* color) const;
     // Another depth surface of the same memory, format and size but a different sample count
     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.
     id<MTLTexture> FindDepthSibling(const DepthTarget& db, id<MTLTexture> self) const;
+    // Changes whenever a GPU-owned entry is added, removed or gets another texture (gpu_version_).
+    uint64_t GpuEntriesVersion() const { return gpu_version_.load(std::memory_order_acquire); }
+    // The render targets of a run of draws. GetColorTarget / GetDepthTarget find the same entry for the
+    // same description until GpuEntriesVersion changes. TargetOf: the entry they returned `attachment`
+    // of. TouchTargets: what these lookups do to the entries they find, in their order.
+    struct TargetUse {
+        Entry* e = nullptr;
+        bool written = false;
+        bool view_usage = false; // the texture allows views of other formats (GetColorTarget's format_view)
+    };
+    TargetUse TargetOf(uint64_t address, id<MTLTexture> attachment, bool written);
+    void TouchTargets(const TargetUse* t, uint32_t n);
 
     // Storage (UAV) image for a T#: a GPU-owned texture (treated like a render target: the
     // initial contents are loaded from guest memory once, later sampling of the same address
@@ -1086,13 +1183,12 @@ public:
     uint64_t EvictedGpuBytes() const { return evicted_gpu_bytes_.load(std::memory_order_relaxed); }
 
 private:
-    struct Entry;
     bool UploadLocked(Entry* e);
     bool UploadLockedImpl(Entry* e);
     bool UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed);
     bool ComputeGuestDigestLocked(Entry* e, uint64_t* out);
     id<MTLTexture> GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
-                                  uint64_t refresh_min_bytes = 0);
+                                  uint64_t refresh_min_bytes = 0, bool async_read = false);
     // Waits for the work committed so far on the cache's queue (queue_: the backend's SideQueue).
     // On Metal 3 that is the renderer's own queue, so the renderer's committed work is drained too.
     // On Metal 4 it is a separate side queue: the renderer's timeline is NOT drained, and a reader
@@ -1153,10 +1249,46 @@ private:
     uint8_t* mem_base_;
     uint64_t mem_size_;
     mutable std::mutex mutex_;
-    std::unordered_multimap<uint64_t, Entry*> entries_; // keyed by guest address
-    // Sampled entries sorted by address, with the running maximum end of each prefix.
-    std::vector<std::pair<Entry*, uint64_t>> sampled_ranges_;
-    bool sampled_ranges_dirty_ = false;
+    std::unordered_multimap<uint64_t, Entry*> entries_; // keyed by guest address (add: InsertLocked)
+    // MayHoldTarget: the GPU-owned entries and marked addresses per slot of the address hash
+    static constexpr uint32_t kAddressBits = 13;
+    std::atomic<uint32_t> address_counts_[1u << kAddressBits] = {};
+    static uint32_t AddressSlot(uint64_t address) {
+        return (uint32_t)((address >> 8) * 0x9e3779b97f4a7c15ull >> (64 - kAddressBits)); // T#s are 256-byte aligned
+    }
+    void CountAddress(uint64_t address, int n) {
+        address_counts_[AddressSlot(address)].fetch_add((uint32_t)n, std::memory_order_release);
+        VoidLookups();
+    }
+    void InsertLocked(Entry* e);
+    // FindCurrent: the sampled entry the last lookup of a T# found, by a hash of the T#. An entry removed
+    // since makes all of them void (sampled_gen_, TrackLocked).
+    struct SampledMemo {
+        const Entry* e = nullptr;
+        uint64_t gen = 0;
+        uint32_t raw[8] = {};
+    };
+    static constexpr uint32_t kMemoBits = 12; // a frame binds some hundreds of T#s
+    SampledMemo sampled_memo_[1u << kMemoBits];
+    uint64_t sampled_gen_ = 1;
+    uint64_t contents_serial_ = 0; // Entry::contents
+    std::atomic<uint64_t> lookup_version_; // starts at another value in every cache
+    static uint32_t MemoSlot(const uint32_t raw[8]);
+    void RemoveGpuLocked(std::unordered_multimap<uint64_t, Entry*>::iterator it);
+    // debug (PS4_GNM_CHECK_IMAGES): does the lookup MayHoldTarget saves and reports what it finds
+    bool check_addresses_ = getenv("PS4_GNM_CHECK_IMAGES") != nullptr;
+    void CheckNoTarget(uint64_t address) const;
+    // Sampled entries sorted by address, with the running maximum end of each prefix. TrackLocked
+    // appends new entries behind the sorted ones and clears `e` of removed ones; the next search
+    // merges the new ones in (thousands of entries: sorting them all at each change was slow).
+    struct SampledRange {
+        uint64_t addr, end, prefix_end;
+        Entry* e;
+    };
+    std::vector<SampledRange> sampled_ranges_;
+    size_t sampled_sorted_ = 0;
+    template <class Fn>
+    void ForSampledOverlapsLocked(uint64_t addr, uint64_t end, Fn fn); // fn(Entry*) per overlap of [addr, end)
     // Address ranges of GPU-owned entries sorted by start, with the running maximum of their
     // ends, for OverlapsGpuTexture. gpu_version_ changes whenever a GPU-owned entry is added,
     // removed or resized (TrackLocked); the index is rebuilt when it was built for another
@@ -1174,7 +1306,7 @@ private:
     mutable std::atomic<uint64_t> gpu_hint_[kHintWords] = {};
     void HintAddLocked(uint64_t addr, uint64_t size) const;
     bool HintNear(uint64_t addr, uint64_t size) const;
-    uint64_t gpu_version_ = 0;
+    std::atomic<uint64_t> gpu_version_{0}; // written under the lock
     mutable uint64_t gpu_index_version_ = ~0ull;
     std::atomic<uint64_t> sampled_count_{0}, sampled_bytes_{0}, gpu_count_{0}, gpu_bytes_{0};
     std::atomic<uint64_t> cpu_submit_epoch_{1}, cpu_uploads_skipped_{0};

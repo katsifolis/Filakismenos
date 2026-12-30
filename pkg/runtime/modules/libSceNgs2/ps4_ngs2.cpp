@@ -273,8 +273,12 @@ constexpr uint32_t ReverbCombCount = 8;
 
 struct CustomReverb {
     OrbisNgs2CustomReverbParam params{};
+    // The input of each channel, one line of max_delay + MaxGrainSamples samples after the other: a render is
+    // written whole before the oldest sample it needs is read.
     std::vector<float> ring;
+    uint32_t max_delay = 0;
     uint32_t ring_cursor = 0;
+    uint32_t quiet_frames[MaxChannels] = {}; // in a row, with nothing in and nothing left to hear
     std::array<std::array<ReverbComb, ReverbCombCount>, MaxChannels> combs;
     std::array<std::array<ReverbAllpass, 4>, MaxChannels> allpasses;
     float wet = 0.0f;
@@ -869,6 +873,10 @@ static RackModel IdentifyRack(const GuestContext* ctx, uint32_t rack_id, uint64_
             if (module.stateSize)
                 NGS2_WARN(4, "custom submixer: delay module %u has %u bytes of state, which is not written\n", i,
                           module.stateSize);
+        } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_1C && module.stateSize == 0) {
+            // Refusing the rack would silence every bus that runs through it, so only the effect is left out.
+            model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_1C;
+            NGS2_WARN(1, "custom submixer: module 0x1c is not modelled, its input passes unchanged\n");
         } else if (module.moduleId == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2 &&
                    ConfigureFx2Module(ctx, module, i, option.rackOption.maxVoices, &model)) {
             model.module_id[i] = ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2;
@@ -1458,6 +1466,15 @@ static void ProcessCustomReverb(CustomReverb& reverb, uint32_t channels, uint32_
         }
         return;
     }
+    if (reverb.wet == 0.0f) { // no reverb to hear; it starts empty when its level comes up
+        for (uint32_t c = 0; c < channels; ++c) {
+            const float* input = src + (size_t)c * MaxGrainSamples;
+            float* output = dst + (size_t)c * MaxGrainSamples;
+            for (uint32_t f = 0; f < frames; ++f) output[f] = reverb.dry * input[f];
+        }
+        reverb.reset = true;
+        return;
+    }
     if (reverb.reset) {
         std::fill(reverb.ring.begin(), reverb.ring.end(), 0.0f);
         for (uint32_t c = 0; c < MaxChannels; ++c) {
@@ -1470,6 +1487,7 @@ static void ProcessCustomReverb(CustomReverb& reverb, uint32_t channels, uint32_
                 std::fill(allpass.buffer.begin(), allpass.buffer.end(), 0.0f);
                 allpass.cursor = 0;
             }
+            reverb.quiet_frames[c] = UINT32_MAX;
         }
         reverb.ring_cursor = 0;
         reverb.reset = false;
@@ -1477,52 +1495,94 @@ static void ProcessCustomReverb(CustomReverb& reverb, uint32_t channels, uint32_
 
     constexpr float reflection_offsets[6] = {0.006f, 0.013f, 0.021f, 0.032f, 0.047f, 0.071f};
     constexpr float reflection_levels[6] = {0.55f, -0.46f, 0.38f, -0.31f, 0.24f, -0.18f};
-    const uint32_t ring_frames = (uint32_t)(reverb.ring.size() / MaxChannels);
+    constexpr float Inaudible = 1e-7f; // -140 dB
+    const uint32_t line_frames = (uint32_t)(reverb.ring.size() / MaxChannels);
     const uint32_t reverb_delay_frames =
-        std::min(ring_frames - 1, (uint32_t)std::lrintf(reverb.params.reverbDelay * sample_rate));
+        std::min(reverb.max_delay - 1, (uint32_t)std::lrintf(reverb.params.reverbDelay * sample_rate));
+    uint32_t reflection_frames[6];
+    for (uint32_t tap = 0; tap < 6; ++tap) {
+        const float delay = std::clamp(reverb.params.reflectionsDelay + reflection_offsets[tap], 0.001f, 0.299f);
+        reflection_frames[tap] = std::min(reverb.max_delay - 1, std::max(1u, (uint32_t)std::lrintf(delay * sample_rate)));
+    }
     const float room_gain = MillibelGain(std::clamp(reverb.params.room, -10000, 0));
     const float reflection_gain = MillibelGain(std::clamp(reverb.params.reflections, -10000, 0));
     const float late_gain = MillibelGain(std::clamp(reverb.params.reverb, -10000, 0));
     const float allpass_gain = 0.25f + 0.002f * std::clamp(reverb.params.diffusion, 0.0f, 100.0f);
 
-    for (uint32_t f = 0; f < frames; ++f) {
-        for (uint32_t c = 0; c < channels; ++c) {
-            const float input = src[(size_t)c * MaxGrainSamples + f];
-            reverb.ring[(size_t)reverb.ring_cursor * MaxChannels + c] = input;
+    for (uint32_t c = 0; c < channels; ++c) {
+        const float* input = src + (size_t)c * MaxGrainSamples;
+        float* output = dst + (size_t)c * MaxGrainSamples;
+        const bool silent = std::all_of(input, input + frames, [](float x) { return x == 0.0f; });
+        // By then the line is all zero, and what circulates in the combs cannot be heard.
+        if (silent && reverb.quiet_frames[c] >= line_frames) {
+            std::fill_n(output, frames, 0.0f);
+            continue;
+        }
+        float* line = reverb.ring.data() + (size_t)c * line_frames;
+        // Calls use(first frame, samples, count) for the one or two runs of the line that start `delay` frames back.
+        const auto runs = [&](uint32_t delay, auto use) {
+            const uint32_t from = (reverb.ring_cursor + line_frames - delay) % line_frames;
+            const uint32_t first = std::min(frames, line_frames - from);
+            use(0u, line + from, first);
+            if (first < frames) use(first, line, frames - first);
+        };
+        runs(0, [&](uint32_t at, float* to, uint32_t n) { std::copy_n(input + at, n, to); });
+        float early[MaxGrainSamples], late_input[MaxGrainSamples];
+        std::fill_n(early, frames, 0.0f);
+        for (uint32_t tap = 0; tap < 6; ++tap) {
+            runs(reflection_frames[tap], [&](uint32_t at, const float* from, uint32_t n) {
+                for (uint32_t f = 0; f < n; ++f) early[at + f] += from[f] * reflection_levels[tap];
+            });
+        }
+        runs(reverb_delay_frames, [&](uint32_t at, const float* from, uint32_t n) {
+            for (uint32_t f = 0; f < n; ++f) late_input[at + f] = from[f] * room_gain;
+        });
 
-            float early = 0.0f;
-            for (uint32_t tap = 0; tap < 6; ++tap) {
-                const float delay = std::clamp(reverb.params.reflectionsDelay + reflection_offsets[tap],
-                                               0.001f, 0.299f);
-                const uint32_t delay_frames =
-                    std::min(ring_frames - 1, std::max(1u, (uint32_t)std::lrintf(delay * sample_rate)));
-                const uint32_t read_frame = (reverb.ring_cursor + ring_frames - delay_frames) % ring_frames;
-                early += reverb.ring[(size_t)read_frame * MaxChannels + c] * reflection_levels[tap];
+        // The combs side by side, so that the compiler can work on several at once.
+        auto& combs = reverb.combs[c];
+        float* buffer[ReverbCombCount];
+        uint32_t cursor[ReverbCombCount];
+        float lowpass[ReverbCombCount], feedback[ReverbCombCount], held[ReverbCombCount];
+        for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+            buffer[i] = combs[i].buffer.data();
+            cursor[i] = combs[i].cursor;
+            lowpass[i] = combs[i].lowpass;
+            feedback[i] = combs[i].feedback;
+            held[i] = combs[i].lowpass_in;
+        }
+        float peak = 0.0f;
+        for (uint32_t f = 0; f < frames; ++f) {
+            float delayed[ReverbCombCount], next[ReverbCombCount];
+            for (uint32_t i = 0; i < ReverbCombCount; ++i) delayed[i] = buffer[i][cursor[i]];
+            for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+                held[i] += lowpass[i] * (delayed[i] - held[i]);
+                next[i] = late_input[f] + held[i] * feedback[i];
             }
-
             float late = 0.0f;
-            for (ReverbComb& comb : reverb.combs[c]) {
-                float delayed = comb.buffer[comb.cursor];
-                comb.lowpass_in += comb.lowpass * (delayed - comb.lowpass_in);
-                const uint32_t input_frame = (reverb.ring_cursor + ring_frames - reverb_delay_frames) % ring_frames;
-                const float late_input = reverb.ring[(size_t)input_frame * MaxChannels + c];
-                comb.buffer[comb.cursor] = late_input * room_gain + comb.lowpass_in * comb.feedback;
-                comb.cursor = (comb.cursor + 1) % comb.active_length;
-                late += delayed;
+            for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+                buffer[i][cursor[i]] = next[i];
+                if (++cursor[i] == combs[i].active_length) cursor[i] = 0;
+                late += delayed[i];
             }
             late /= ReverbCombCount;
             for (ReverbAllpass& allpass : reverb.allpasses[c]) {
                 const float delayed = allpass.buffer[allpass.cursor];
-                const float output = delayed - allpass_gain * late;
-                allpass.buffer[allpass.cursor] = late + allpass_gain * output;
-                allpass.cursor = (allpass.cursor + 1) % (uint32_t)allpass.buffer.size();
-                late = output;
+                const float out = delayed - allpass_gain * late;
+                allpass.buffer[allpass.cursor] = late + allpass_gain * out;
+                if (++allpass.cursor == (uint32_t)allpass.buffer.size()) allpass.cursor = 0;
+                late = out;
             }
-            dst[(size_t)c * MaxGrainSamples + f] =
-                reverb.dry * input + reverb.wet * (room_gain * reflection_gain * early + late_gain * late);
+            peak = std::max(peak, std::fabs(late));
+            output[f] = reverb.dry * input[f] + reverb.wet * (room_gain * reflection_gain * early[f] + late_gain * late);
         }
-        reverb.ring_cursor = (reverb.ring_cursor + 1) % ring_frames;
+        for (uint32_t i = 0; i < ReverbCombCount; ++i) {
+            combs[i].cursor = cursor[i];
+            combs[i].lowpass_in = held[i];
+        }
+        if (!silent || peak > Inaudible) reverb.quiet_frames[c] = 0;
+        else reverb.quiet_frames[c] += std::min(frames, UINT32_MAX - reverb.quiet_frames[c]);
     }
+    reverb.ring_cursor = (reverb.ring_cursor + frames) % line_frames;
 }
 
 static void ProcessCustomDelay(CustomDelay& d, uint32_t channels, const float* src, float* dst, uint32_t frames) {
@@ -1859,6 +1919,9 @@ static uint32_t SendMixer(GuestContext* ctx, System& sys, Voice& v, uint32_t fra
             ProcessCustomReverb(v.custom_reverbs[m], v.channels, sys.option.sampleRate, src, dst, frames);
         } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_DELAY) {
             ProcessCustomDelay(v.custom_delays[m], v.channels, src, dst, frames);
+        } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_1C) {
+            for (uint32_t c = 0; src != dst && c < v.channels; ++c)
+                std::copy_n(src + (size_t)c * MaxGrainSamples, frames, dst + (size_t)c * MaxGrainSamples);
         } else if (module_id == ORBIS_NGS2_CUSTOM_MODULE_ID_USER_FX2) {
             const Fx2VoiceRuntime& fx = v.rack->fx2_modules[m].voices[v.voice_index];
             if (fx.active) {
@@ -2420,8 +2483,7 @@ static uint32_t ApplyCustomReverbParam(Voice& v, uint8_t* p, uint32_t id, uint16
             comb.lowpass = lowpass;
         }
     }
-    reverb.active = true;
-    reverb.reset = true;
+    reverb.active = true; // what is in the lines plays on: titles send these parameters while sound runs
     return 0;
 }
 
@@ -3127,8 +3189,8 @@ static OrbisNgs2Handle RegisterRack(System& sys, uint32_t rack_id, const OrbisNg
             for (uint32_t module = 0; module < rack.num_custom_gains; ++module) {
                 if (rack.module_id[module] != ORBIS_NGS2_CUSTOM_MODULE_ID_REVERB) continue;
                 CustomReverb& reverb = rack.reverbs[(size_t)voice * rack.num_custom_gains + module];
-                const uint32_t ring_frames = model.reverb_size[module] ? 14400 : 4800;
-                reverb.ring.resize((size_t)ring_frames * MaxChannels);
+                reverb.max_delay = model.reverb_size[module] ? 14400 : 4800;
+                reverb.ring.resize((size_t)(reverb.max_delay + MaxGrainSamples) * MaxChannels);
                 for (uint32_t channel = 0; channel < MaxChannels; ++channel) {
                     for (uint32_t i = 0; i < ReverbCombCount; ++i) {
                         const uint32_t length = std::max(1u, (uint32_t)std::lrintf(comb_delays[i] * rack.sample_rate));

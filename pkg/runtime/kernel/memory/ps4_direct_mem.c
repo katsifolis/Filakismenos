@@ -137,6 +137,28 @@ void ps4_direct_mem_on_unmap(GuestContext *ctx, uint64_t addr, size_t size) {
     pthread_mutex_unlock(&g_direct_mutex);
 }
 
+// Virtual write tracking cannot exclude writes through a second mapping of these bytes.
+bool ps4_direct_mem_has_alias(uint64_t addr, size_t size) {
+    bool alias = false;
+    pthread_mutex_lock(&g_direct_mutex);
+    for (DirectMapping *m = g_dmaps; m && !alias; m = m->next) {
+        if (addr >= m->vaddr + m->size || addr + size <= m->vaddr) continue;
+        if (addr < m->vaddr || addr + size > m->vaddr + m->size) {
+            alias = true; // straddles a mapping boundary
+            break;
+        }
+        uint64_t phys = m->phys + (addr - m->vaddr);
+        for (DirectMapping *other = g_dmaps; other; other = other->next) {
+            if (other != m && phys < other->phys + other->size && other->phys < phys + size) {
+                alias = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_direct_mutex);
+    return alias;
+}
+
 // Physical address backing guest address `addr`, if it is mapped direct memory.
 static bool dm_lookup(uint64_t addr, uint64_t *start, uint64_t *end, uint64_t *phys) {
     bool ok = false;
