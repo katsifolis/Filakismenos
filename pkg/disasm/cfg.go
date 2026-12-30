@@ -21,9 +21,18 @@ type Instruction struct {
 	// conservative default.
 	CarryDead    bool
 	OverflowDead bool
+	SignDead     bool // the same for SF
+	flagsDead    bool // for all of them
 	// VecDead: the parts of the vector registers above lane 0 that cannot be read after this
 	// instruction before being written again (see vec_liveness.go). None is the default.
 	VecDead VecParts
+	// StackPrivate: the memory operand is based on RSP or RBP and lies in stack of this function
+	// that no other thread has the address of (see stack_private.go). False is the conservative
+	// default.
+	StackPrivate bool
+	// StackAligned: the memory operand is based on RSP or RBP and a multiple of its size as long
+	// as RSP is a multiple of 8 at function entries (see stack_private.go).
+	StackAligned bool
 }
 
 // BasicBlock represents a straight-line sequence of instructions.
@@ -708,8 +717,9 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
 	fn.UsesYmm = usesYmm(fn)
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
-		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+		analyzeCarryOverflowLiveness(fn)
 		AnalyzeVecLiveness(fn)
+		AnalyzeStackPrivate(fn, d.elf.LandingPadsIn(fn.EntryAddr, fn.EndAddr))
 	}
 	return fn, discoveredCalls, nil
 }
@@ -1251,8 +1261,9 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
 	fn.UsesYmm = usesYmm(fn)
 	d.analyzeBlockFlagLiveness(fn)
 	if !d.SkipFlagLiveness {
-		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+		analyzeCarryOverflowLiveness(fn)
 		AnalyzeVecLiveness(fn)
+		AnalyzeStackPrivate(fn, d.elf.LandingPadsIn(fn.EntryAddr, fn.EndAddr))
 	}
 	return fn, discoveredCalls, nil
 }

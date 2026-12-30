@@ -506,7 +506,7 @@ func TestRegressInt41Continues(t *testing.T) {
 // TestExecStackRsp checks PUSH/POP with RSP operands by execution.
 func TestRegressCallRspOperand(t *testing.T) {
 	lines := liftBlock(t, "ff542438")[0] // call qword ptr [rsp+0x38]
-	requireInOrder(t, "call [rsp+0x38]", lines, "add x16, x26, #56", "ldr x0, [x28, x16]",
+	requireInOrder(t, "call [rsp+0x38]", lines, "add x16, x28, x26", "ldapur x0, [x16, #56]",
 		"sub x26, x26, #8", "bl _recomp_indirect_call")
 }
 
@@ -581,7 +581,7 @@ func TestRegressJumpDispatchKeepsFlags(t *testing.T) {
 		return out
 	}
 	lines := lift("4801d8", "ffe0") // add rax, rbx; jmp rax
-	requireInOrder(t, "add; jmp rax", lines, "adds x19, x19, x20", "mov x0, x19", "cfinv", "mrs x17, nzcv",
+	requireInOrder(t, "add; jmp rax", lines, "adds x19, x19, x20", "cfinv", "mov x0, x19", "mrs x17, nzcv",
 		"cmp x0, x16", "b.lo L_fn_0x1000_outside_0x1003", "cmp x0, x16", "b.hs L_fn_0x1000_outside_0x1003",
 		"msr nzcv, x17", "eor x16, x16, x0", "cbz x16, L_fn_0x1000_loc_0x1000", "cbz x16, L_fn_0x1000_loc_0x1010",
 		"cbz x16, L_fn_0x1000_loc_0x1020", "b L_fn_0x1000_not_local_0x1003", "L_fn_0x1000_outside_0x1003:",

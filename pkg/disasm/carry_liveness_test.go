@@ -21,7 +21,8 @@ type testBlock struct {
 	insts []string
 }
 
-var testOps = map[string]x86asm.Op{"JE": x86asm.JE, "JNE": x86asm.JNE, "JB": x86asm.JB, "LOOP": x86asm.LOOP}
+var testOps = map[string]x86asm.Op{"JE": x86asm.JE, "JNE": x86asm.JNE, "JB": x86asm.JB, "LOOP": x86asm.LOOP,
+	"JS": x86asm.JS, "JL": x86asm.JL, "JG": x86asm.JG, "JP": x86asm.JP}
 
 // testOutside is a function entry outside the function under test, testNotFunc an address
 // outside it that is no function entry (testIsFunc).
@@ -152,7 +153,7 @@ func TestCarryOverflowLiveness(t *testing.T) {
 		{"adc chain over a dec/jnz back edge", []testBlock{
 			{"entry", []string{clc}},
 			{"loop", []string{adcMem, leaRsi, decRcx, "jcc:JNE:loop"}},
-			{"exit", []string{ret}},
+			{"exit", []string{xorEax, ret}},
 		}, nil, []want{
 			{label: "entry", idx: 0, carryDead: false},
 			{label: "loop", idx: 0, carryDead: false, overDead: true, checkOver: true},
@@ -163,7 +164,7 @@ func TestCarryOverflowLiveness(t *testing.T) {
 			{"entry", []string{cmpRR, "jcc:JE:taken"}},
 			{"fall", []string{adcImm, ret}},
 			{"taken", []string{xorEax, ret}},
-		}, nil, []want{{label: "entry", idx: 0, carryDead: false}, {label: "fall", idx: 0, carryDead: true}}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false}, {label: "fall", idx: 0, carryDead: false}}}, // RET
 		{"Jcc: the taken edge reads CF", []testBlock{
 			{"entry", []string{cmpRR, "jcc:JE:taken"}},
 			{"fall", []string{xorEax, ret}},
@@ -179,9 +180,12 @@ func TestCarryOverflowLiveness(t *testing.T) {
 			{"other", []string{ret}},
 			{"reader", []string{adcImm, ret}},
 		}, nil, []want{{label: "entry", idx: 0, carryDead: false}, {label: "entry", idx: 1, carryDead: false}}},
-		{"tail jump out of the function", []testBlock{
+		{"tail jump out of the function: the flags reach it", []testBlock{
 			{"entry", []string{addRR, "jmp:out"}},
-		}, nil, []want{{label: "entry", idx: 0, carryDead: true}}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false, checkOver: true}}},
+		{"RET: the flags reach the caller", []testBlock{
+			{"entry", []string{addRR, movRaxRb, ret}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false, checkOver: true}}},
 		{"jump out of the function to a non-function target: unknown", []testBlock{
 			{"entry", []string{addRR, "jmp:nofn"}},
 		}, nil, []want{{label: "entry", idx: 0, carryDead: false, overDead: false, checkOver: true}}},
@@ -192,23 +196,23 @@ func TestCarryOverflowLiveness(t *testing.T) {
 		{"Jcc out of the function to a function: tail call", []testBlock{
 			{"entry", []string{addRR, "jcc:JE:out"}},
 			{"fall", []string{xorEax, ret}},
-		}, nil, []want{{label: "entry", idx: 0, carryDead: true}}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false}}},
 		{"jump table with a CF reader", []testBlock{
 			{"entry", []string{addRR, jmpRax}},
 			{"t1", []string{ret}},
 			{"t2", []string{adcImm, ret}},
 		}, map[string][]string{"entry": {"t1", "t2"}}, []want{{label: "entry", idx: 0, carryDead: false}}},
-		{"jump table without CF readers", []testBlock{
+		{"jump table without CF readers: the jump can still go elsewhere", []testBlock{
 			{"entry", []string{addRR, jmpRax}},
-			{"t1", []string{ret}},
+			{"t1", []string{xorEax, ret}},
 			{"t2", []string{xorEax, ret}},
-		}, map[string][]string{"entry": {"t1", "t2"}}, []want{{label: "entry", idx: 0, carryDead: true}}},
+		}, map[string][]string{"entry": {"t1", "t2"}}, []want{{label: "entry", idx: 0, carryDead: false, checkOver: true}}},
 		{"indirect jump without a table: unknown successors", []testBlock{
 			{"entry", []string{addRR, jmpRax}},
 		}, nil, []want{{label: "entry", idx: 0, carryDead: false, overDead: false, checkOver: true}}},
-		{"CALL kills CF and OF", []testBlock{
-			{"entry", []string{addRR, "call:out", adcImm, ret}},
-		}, nil, []want{{label: "entry", idx: 0, carryDead: true, overDead: true, checkOver: true}}},
+		{"CALL: the flags reach the callee", []testBlock{
+			{"entry", []string{addRR, "call:out", xorEax, ret}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false, checkOver: true}}},
 		{"INT 0x41 at a block end falls through to a CF reader", []testBlock{
 			{"entry", []string{addRR, int41}},
 			{"next", []string{adcImm, ret}},
@@ -231,7 +235,7 @@ func TestCarryOverflowLiveness(t *testing.T) {
 		}, nil, []want{{label: "entry", idx: 0, carryDead: true}, {label: "entry", idx: 1, carryDead: false}}},
 		{"RCL reads the CF of a SHL", []testBlock{
 			{"entry", []string{shl1, rcl1, ret}},
-		}, nil, []want{{label: "entry", idx: 0, carryDead: false}, {label: "entry", idx: 1, carryDead: true}}},
+		}, nil, []want{{label: "entry", idx: 0, carryDead: false}, {label: "entry", idx: 1, carryDead: false}}}, // RET
 		{"an unknown instruction reads CF and OF", []testBlock{
 			{"entry", []string{addRR, syscall, xorEax, ret}},
 		}, nil, []want{{label: "entry", idx: 0, carryDead: false, overDead: false, checkOver: true}}},
@@ -252,7 +256,7 @@ func TestCarryOverflowLiveness(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fn, addrs := buildFunction(t, tc.blocks, tc.tables)
-			analyzeCarryOverflowLiveness(fn, testIsFunc)
+			analyzeCarryOverflowLiveness(fn)
 			for _, w := range tc.want {
 				in := fn.Blocks[addrs[w.label]].Insts[w.idx]
 				if in.CarryDead != w.carryDead {
@@ -287,5 +291,41 @@ func TestCarryOverflowLiveness(t *testing.T) {
 				t.Errorf("%v: SkipFlags = %v, want %v", in.Inst, in.SkipFlags, tc.skip)
 			}
 		})
+	}
+}
+
+// SF across blocks, and SkipFlags where the next block defines every flag.
+func TestSignLiveness(t *testing.T) {
+	const (
+		addRR   = "4801d8"
+		adcImm  = "4883d100"
+		xorEax  = "31c0"
+		ret     = "c3"
+		syscall = "0f05"
+		shlCl   = "48d3e2"
+	)
+	for _, tc := range []struct {
+		name       string
+		blocks     []testBlock
+		sign, skip bool
+	}{
+		{"JE and a new definition", []testBlock{{"entry", []string{addRR, "jcc:JE:exit"}}, {"next", []string{xorEax, ret}}, {"exit", []string{xorEax, ret}}}, true, false},
+		{"JS", []testBlock{{"entry", []string{addRR, "jcc:JS:exit"}}, {"next", []string{ret}}, {"exit", []string{ret}}}, false, false},
+		{"JL", []testBlock{{"entry", []string{addRR, "jcc:JL:exit"}}, {"next", []string{ret}}, {"exit", []string{ret}}}, false, false},
+		{"JG in a successor", []testBlock{{"entry", []string{addRR, "jcc:JE:exit"}}, {"next", []string{"jcc:JG:exit", ret}}, {"exit", []string{ret}}}, false, false},
+		{"JP", []testBlock{{"entry", []string{addRR, "jcc:JP:exit"}}, {"next", []string{xorEax, ret}}, {"exit", []string{xorEax, ret}}}, true, false},
+		{"RET", []testBlock{{"entry", []string{addRR, ret}}}, false, false},
+		{"CALL", []testBlock{{"entry", []string{addRR, "call:out", xorEax, ret}}}, false, false},
+		{"tail call", []testBlock{{"entry", []string{addRR, "jmp:out"}}}, false, false},
+		{"defined in the next block", []testBlock{{"entry", []string{addRR}}, {"next", []string{xorEax, ret}}}, true, true},
+		{"only CF read in the next block", []testBlock{{"entry", []string{addRR}}, {"next", []string{adcImm, ret}}}, true, false},
+		{"unknown instruction", []testBlock{{"entry", []string{addRR}}, {"next", []string{syscall, xorEax, ret}}}, false, false},
+		{"shift by CL passes through", []testBlock{{"entry", []string{addRR}}, {"next", []string{shlCl, "jcc:JS:exit"}}, {"exit", []string{ret}}}, false, false},
+	} {
+		fn, addrs := buildFunction(t, tc.blocks, nil)
+		analyzeCarryOverflowLiveness(fn)
+		if in := fn.Blocks[addrs["entry"]].Insts[0]; in.SignDead != tc.sign || in.SkipFlags != tc.skip {
+			t.Errorf("%s: SignDead %v, SkipFlags %v, want %v, %v", tc.name, in.SignDead, in.SkipFlags, tc.sign, tc.skip)
+		}
 	}
 }

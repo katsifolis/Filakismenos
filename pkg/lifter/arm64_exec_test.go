@@ -113,7 +113,7 @@ func liftSeq(t *testing.T, l *Arm64Lifter, c execCase, pc uint64) ([]string, *di
 			}
 		}
 	}
-	var out []string
+	var low []Lowered // lifted as the emitter does it
 	for i, h := range c.code {
 		b, err := hex.DecodeString(h)
 		if err != nil {
@@ -128,11 +128,17 @@ func liftSeq(t *testing.T, l *Arm64Lifter, c execCase, pc uint64) ([]string, *di
 			c.prep(i, &di)
 		}
 		next := pc + uint64(inst.Len)
-		out, err = l.LiftInstructionToBuf(di, next, fn, out)
+		lines, err := l.LowerInstruction(di, next, fn, nil)
 		if err != nil {
 			t.Fatalf("%s: lift %v: %v", c.name, inst, err)
 		}
+		low = append(low, Lowered{Inst: di, NextPC: next, Lines: lines})
 		pc = next
+	}
+	l.FinishBlock(low)
+	var out []string
+	for _, in := range low {
+		out = append(out, in.Lines...)
 	}
 	return out, fn
 }

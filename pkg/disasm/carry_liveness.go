@@ -6,20 +6,64 @@ import (
 	"golang.org/x/arch/x86/x86asm"
 )
 
-// CF/OF liveness across the blocks of a function.
+// Flag liveness across the blocks of a function.
 //
 // The ARM64 assembly lifter keeps x86 CF in ARM C with an inverted sense after subtractions
 // (C = !CF, ARM's borrow convention) and the direct sense after additions and logical
 // operations. At a block boundary the lifter assumes the subtract sense, so a block that ends in
 // the other sense has to invert C on the way out, but only when a successor can read CF before
 // redefining it. Some lowerings also preserve CF (INC/DEC) or compute CF/OF (rotates) only when
-// the flag is live. This pass computes, per instruction, whether CF and OF are dead after it.
-// It is conservative: unknown successors and unknown instructions keep the flags live.
+// the flag is live, and the sign of an 8- or 16-bit result only if SF is. This pass computes, per
+// instruction, whether CF, OF and SF are dead after it, and sets SkipFlags where every flag is.
+// It is conservative: unknown successors and unknown instructions keep the flags live, and so does
+// every way out of the function: return, call, tail call and indirect jump. (A translated indirect
+// jump also branches to the targets of the function's other tables, and a table can be read past its
+// end, so its successors are taken as unknown even with a table.)
 
 const (
 	flagCF uint8 = 1 << iota
 	flagOF
+	flagSF
+	flagZF
+	flagPF
+	flagAll = flagCF | flagOF | flagSF | flagZF | flagPF
 )
+
+// flagEffect returns the flags an instruction reads (before writing) and the ones it defines.
+func flagEffect(inst x86asm.Inst) (reads, kills uint8) {
+	reads, kills, known := knownCarryOverflowEffect(inst)
+	if !known {
+		return flagAll, 0
+	}
+	if inst.Op == x86asm.CALL { // the callee sees the flags, the caller only what it returns
+		return flagAll, flagAll
+	}
+	switch inst.Op {
+	case x86asm.JE, x86asm.JNE, x86asm.SETE, x86asm.SETNE, x86asm.CMOVE, x86asm.CMOVNE,
+		x86asm.FCMOVE, x86asm.FCMOVNE, x86asm.LOOPE, x86asm.LOOPNE,
+		x86asm.JBE, x86asm.JA, x86asm.SETBE, x86asm.SETA, x86asm.CMOVBE, x86asm.CMOVA,
+		x86asm.FCMOVBE, x86asm.FCMOVNBE:
+		reads |= flagZF
+	case x86asm.JS, x86asm.JNS, x86asm.SETS, x86asm.SETNS, x86asm.CMOVS, x86asm.CMOVNS,
+		x86asm.JL, x86asm.JGE, x86asm.SETL, x86asm.SETGE, x86asm.CMOVL, x86asm.CMOVGE:
+		reads |= flagSF
+	case x86asm.JLE, x86asm.JG, x86asm.SETLE, x86asm.SETG, x86asm.CMOVLE, x86asm.CMOVG:
+		reads |= flagSF | flagZF
+	case x86asm.JP, x86asm.JNP, x86asm.SETP, x86asm.SETNP, x86asm.CMOVP, x86asm.CMOVNP, x86asm.FCMOVU, x86asm.FCMOVNU:
+		reads |= flagPF | flagOF // the lifter keeps PF in V
+	case x86asm.LAHF, x86asm.PUSHF, x86asm.PUSHFD, x86asm.PUSHFQ:
+		reads = flagAll
+	case x86asm.ADD, x86asm.SUB, x86asm.CMP, x86asm.TEST, x86asm.AND, x86asm.OR, x86asm.XOR, x86asm.NEG, x86asm.INC, x86asm.DEC,
+		x86asm.ADC, x86asm.SBB, x86asm.COMISS, x86asm.UCOMISS, x86asm.COMISD, x86asm.UCOMISD,
+		x86asm.VCOMISS, x86asm.VUCOMISS, x86asm.VCOMISD, x86asm.VUCOMISD:
+		kills |= flagSF | flagZF | flagPF
+	case x86asm.SHL, x86asm.SHR, x86asm.SAR:
+		if kills != 0 { // an immediate count that is not 0
+			kills |= flagSF | flagZF | flagPF
+		}
+	}
+	return reads, kills
+}
 
 // carryOverflowEffect returns the CF/OF bits an instruction reads (before writing) and the bits
 // it defines (writes or leaves undefined, so an earlier value cannot be observed through it).
@@ -147,7 +191,7 @@ func readsAnyFlag(inst x86asm.Inst) bool {
 		return true
 	}
 	switch op {
-	case x86asm.ADC, x86asm.SBB, x86asm.RCL, x86asm.RCR, x86asm.CMC, x86asm.LAHF,
+	case x86asm.CALL, x86asm.ADC, x86asm.SBB, x86asm.RCL, x86asm.RCR, x86asm.CMC, x86asm.LAHF,
 		x86asm.PUSHF, x86asm.PUSHFD, x86asm.PUSHFQ,
 		x86asm.FCMOVB, x86asm.FCMOVNB, x86asm.FCMOVE, x86asm.FCMOVNE,
 		x86asm.FCMOVBE, x86asm.FCMOVNBE, x86asm.FCMOVU, x86asm.FCMOVNU:
@@ -257,10 +301,9 @@ func blockSuccessors(fn *Function, b *BasicBlock, isFunc func(uint64) bool) (suc
 	return nil, true
 }
 
-// analyzeCarryOverflowLiveness sets Instruction.CarryDead / OverflowDead for every instruction
-// of fn (see the comment at the top of the file). isFunc reports whether a direct branch target
-// outside fn is a function entry (a tail call).
-func analyzeCarryOverflowLiveness(fn *Function, isFunc func(uint64) bool) {
+// analyzeCarryOverflowLiveness sets Instruction.CarryDead / OverflowDead / SignDead for every instruction
+// of fn (see the comment at the top of the file).
+func analyzeCarryOverflowLiveness(fn *Function) {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return
 	}
@@ -271,10 +314,19 @@ func analyzeCarryOverflowLiveness(fn *Function, isFunc func(uint64) bool) {
 	}
 	infos := make(map[uint64]*info, len(fn.Blocks))
 	for addr, b := range fn.Blocks {
-		s, u := blockSuccessors(fn, b, isFunc)
+		s, u := blockSuccessors(fn, b, nil) // without a function test every branch out of fn is unknown
+		if n := len(b.Insts); n > 0 {
+			switch last := b.Insts[n-1].Inst; last.Op {
+			case x86asm.RET, x86asm.LRET:
+				u = true
+			case x86asm.JMP:
+				if _, direct := last.Args[0].(x86asm.Rel); !direct {
+					u = true
+				}
+			}
+		}
 		infos[addr] = &info{succs: s, unknown: u}
 	}
-	all := flagCF | flagOF
 	for changed := true; changed; {
 		changed = false
 		for i := len(fn.BlockOrder) - 1; i >= 0; i-- {
@@ -285,7 +337,7 @@ func analyzeCarryOverflowLiveness(fn *Function, isFunc func(uint64) bool) {
 			}
 			var live uint8
 			if bi.unknown {
-				live = all
+				live = flagAll
 			}
 			for _, s := range bi.succs {
 				if si := infos[s]; si != nil {
@@ -296,12 +348,21 @@ func analyzeCarryOverflowLiveness(fn *Function, isFunc func(uint64) bool) {
 				in := &b.Insts[k]
 				in.CarryDead = live&flagCF == 0
 				in.OverflowDead = live&flagOF == 0
-				reads, kills := carryOverflowEffect(in.Inst)
+				in.SignDead = live&flagSF == 0
+				in.flagsDead = live == 0
+				reads, kills := flagEffect(in.Inst)
 				live = (live &^ kills) | reads
 			}
 			if live != bi.in {
 				bi.in = live
 				changed = true
+			}
+		}
+	}
+	for _, b := range fn.Blocks {
+		for k := range b.Insts {
+			if in := &b.Insts[k]; in.flagsDead && definesAllFlags(in.Inst) {
+				in.SkipFlags = true
 			}
 		}
 	}

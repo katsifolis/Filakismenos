@@ -431,7 +431,7 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 	l := e.lifter.Clone()
 	l.SetOutOfLine(true)
 	islands := 0 // slow paths emitted inside a function (label numbers)
-	var linesBuf []string
+	var lowered []lifter.Lowered
 
 	w.WriteString("// Chunk ")
 	w.WriteString(strconv.Itoa(chunkIdx))
@@ -491,31 +491,30 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 			l.ResetFlags()
 
 			var lastInst disasm.Instruction
-			for _, inst := range block.Insts {
-				if e.bb60fps {
-					inst = bloodbornePatchInst(inst)
-					if custom, ok := bloodborneDynamicDeltaLines(inst.Address); ok {
-						for _, line := range custom {
-							w.WriteString(line)
-							w.WriteByte('\n')
+			for first := 0; first < len(block.Insts); first += liftedAtOnce {
+				lowered = lowered[:0]
+				for _, inst := range block.Insts[first:min(first+liftedAtOnce, len(block.Insts))] {
+					if e.bb60fps {
+						inst = bloodbornePatchInst(inst)
+						if custom, ok := bloodborneDynamicDeltaLines(inst.Address); ok {
+							lowered = append(lowered, lifter.Lowered{Inst: inst, Lines: custom, Raw: true})
+							lastInst = inst
+							continue
 						}
-						lastInst = inst
-						continue
 					}
+					lastInst = inst
+					nextPC := inst.Address + uint64(inst.Inst.Len)
+					lines, err := l.LowerInstruction(inst, nextPC, fn, nil)
+					if err != nil {
+						lines = []string{fmt.Sprintf("    // 0x%x: %s [UNSUPPORTED: %v]", inst.Address, inst.Inst.String(), err), "    brk #0"}
+					}
+					lowered = append(lowered, lifter.Lowered{Inst: inst, NextPC: nextPC, Lines: lines, Raw: err != nil})
 				}
-				lastInst = inst
-				nextPC := inst.Address + uint64(inst.Inst.Len)
-				lines, err := l.LiftInstructionToBuf(inst, nextPC, fn, linesBuf[:0])
-				if err != nil {
-					fmt.Fprintf(w, "    // 0x%x: %s [UNSUPPORTED: %v]\n    brk #0\n", inst.Address, inst.Inst.String(), err)
-				} else {
-					linesBuf = lines
-					for _, line := range lines {
-						w.WriteString(line)
-						w.WriteByte('\n')
-					}
+				l.FinishBlock(lowered)
+				for i := range lowered {
+					writeLines(w, lowered[i].Lines)
 					if l.HasSlowPaths() {
-						pending += len(lines)
+						pending += len(lowered[i].Lines)
 					}
 					if pending > slowPathReach {
 						islands++
@@ -569,6 +568,10 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 // a branch's own count as well: at most 8 instructions for the 7 lines or more of an ordered access,
 // so less than 6900 instructions in all.
 const slowPathReach = 6000
+
+// liftedAtOnce is the most instructions of a block that share addresses: their slow paths may be
+// emitted before the branches to them, which must stay in reach.
+const liftedAtOnce = 200
 
 func writeLines(w *bytes.Buffer, lines []string) {
 	for _, line := range lines {

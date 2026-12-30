@@ -13,11 +13,11 @@ import (
 //
 // x86 keeps loads ordered with loads, stores with stores and loads before later stores; ARM
 // orders none of them. As in the C backend (MEM_LD*/MEM_ST* in recomp_context.h), guest memory
-// accesses whose address is not RSP- or RBP-relative use load-acquire (LDAPR, RCpc) and
-// store-release (STLR): lock-free guest code that publishes data with plain stores and reads it
-// with plain loads keeps its ordering. RSP/RBP-relative accesses are thread-private stack and
-// frame accesses and stay plain, as do vector, FP and x87 accesses (the C backend did not order
-// them either, and TLOU was correct without it).
+// accesses use load-acquire (LDAPR, RCpc) and store-release (STLR): lock-free guest code that
+// publishes data with plain stores and reads it with plain loads keeps its ordering. RSP- and
+// RBP-relative accesses to stack that no other thread has the address of (Instruction.StackPrivate)
+// stay plain, as do vector, FP and x87 accesses (the C backend did not order them either, and TLOU
+// was correct without it).
 //
 // The ordering is applied to the lowering of one instruction after it is generated: every scalar
 // GPR load or store of the form [x28, xN] (guest memory base + guest address; xN != x26, the
@@ -44,7 +44,7 @@ import (
 // would only add ordering x86 never promised. The spec left "LDAPR or LDAR" to measurement; it
 // was settled by this argument, and Task 9's TSO on/off A/B measured the cost of the ordering.
 
-// SetTSO turns x86 memory ordering for non-stack guest memory on (the default) or off.
+// SetTSO turns x86 memory ordering for guest memory other threads can see on (the default) or off.
 func (l *Arm64Lifter) SetTSO(on bool) {
 	l.noTSO = !on
 }
@@ -235,12 +235,13 @@ func markScratchUse(code string, used *[8]bool) {
 }
 
 // tsoApplies reports whether the instruction's guest memory accesses are ordered: it has an
-// explicit memory operand that is not RSP- or RBP-relative, no vector or MMX register operand,
+// explicit memory operand that is not private stack, no vector or MMX register operand,
 // and it is neither an x87 nor a string instruction
 // (its implicit RSI/RDI accesses are block copies, which x86 fast-string operations do not order
 // either). The SSE forms of MOVSD/CMPSD share the opcode names; their accesses are vector
 // accesses, which stay plain anyway.
-func tsoApplies(inst x86asm.Inst) bool {
+func tsoApplies(in disasm.Instruction) bool {
+	inst := in.Inst
 	if isStringOp(inst.Op) || strings.HasPrefix(inst.Op.String(), "F") {
 		return false // string instructions; x87
 	}
@@ -252,15 +253,17 @@ func tsoApplies(inst x86asm.Inst) bool {
 		if r, ok := a.(x86asm.Reg); ok && (r >= x86asm.X0 && r <= x86asm.Y15 || r >= x86asm.M0 && r <= x86asm.M7) {
 			return false // vector, SIMD and MMX instructions (also their scalar element accesses)
 		}
-		if m, ok := a.(x86asm.Mem); ok {
-			switch m.Base {
-			case x86asm.RSP, x86asm.ESP, x86asm.RBP, x86asm.EBP:
-				return false
-			}
-			ordered = true
+		if _, ok := a.(x86asm.Mem); ok {
+			ordered = !in.StackPrivate
 		}
 	}
 	return ordered
+}
+
+// deadCompare reports a CMP or TEST whose flags nobody reads. Its load is there for its fault only:
+// nothing can tell when it was done, so it needs no order.
+func deadCompare(inst disasm.Instruction) bool {
+	return inst.SkipFlags && (inst.Inst.Op == x86asm.CMP || inst.Inst.Op == x86asm.TEST)
 }
 
 func isStringOp(op x86asm.Op) bool {
@@ -276,7 +279,7 @@ func isStringOp(op x86asm.Op) bool {
 // applyTSO rewrites the scalar guest memory accesses of lines[start:] (the lowering of inst)
 // into acquire loads and release stores.
 func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, nextPC uint64, lines []string, start int) []string {
-	if !tsoApplies(inst.Inst) {
+	if !tsoApplies(inst) || deadCompare(inst) {
 		return lines
 	}
 	body := lines[start:]
@@ -337,7 +340,7 @@ func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, nextPC uint64, lines []s
 }
 
 // constReg follows the value of x16, the address register of the lowerings, through the
-// MOVZ/MOVK sequences of loadImm64.
+// immediate materializations of loadImm64.
 type constReg struct {
 	value uint64
 	known bool
@@ -360,23 +363,32 @@ func (c *constReg) step(line string) {
 	if a, ok := parseScalarAccess(line); ok && a.addr == "x16" && a.data != "x16" && a.data != "w16" {
 		return
 	}
-	keep := strings.HasPrefix(code, "movk x16, #")
-	if !keep && !strings.HasPrefix(code, "movz x16, #") {
+	if imm, ok := strings.CutPrefix(code, "orr x16, xzr, #"); ok {
+		v, err := strconv.ParseUint(imm, 0, 64)
+		c.value, c.known = v, err == nil
+		return
+	}
+	op, operands, _ := strings.Cut(code, " ")
+	imm, ok := strings.CutPrefix(operands, "x16, #")
+	if !ok || op != "movz" && op != "movn" && op != "movk" {
 		c.known = false
 		return
 	}
-	imm, shift, ok := strings.Cut(code[len("movz x16, #"):], ", lsl #")
+	imm, shift, hasShift := strings.Cut(imm, ", lsl #")
 	v, errV := strconv.ParseUint(imm, 0, 16)
 	n, errN := strconv.ParseUint(shift, 10, 6)
-	if !ok || errV != nil || errN != nil {
+	if !hasShift || errV != nil || errN != nil {
 		c.known = false
 		return
 	}
-	if keep {
+	switch op {
+	case "movk":
 		c.value = c.value&^(0xffff<<n) | v<<n
-		return
+	case "movn":
+		c.value, c.known = ^(v << n), true
+	case "movz":
+		c.value, c.known = v<<n, true
 	}
-	c.value, c.known = v<<n, true
 }
 
 // splitKind says what is known at build time about an access crossing a 16-byte boundary.

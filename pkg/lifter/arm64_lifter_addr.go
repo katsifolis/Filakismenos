@@ -101,7 +101,8 @@ func (l *Arm64Lifter) foldOrdered(inst disasm.Instruction, nextPC uint64, body [
 	checked := 0
 	for i := from; i < len(body); i++ {
 		if a, ok := parseScalarAccess(body[i]); ok && a.addr == reg {
-			out = l.hostAccess(out, a, scratch, off, checked)
+			same := checked == accessSize(a.op, a.data)
+			out = l.hostAccess(out, a, scratch, off, splitUnknown, same, same)
 			checked = accessSize(a.op, a.data)
 			continue
 		}
@@ -114,9 +115,10 @@ func (l *Arm64Lifter) foldOrdered(inst disasm.Instruction, nextPC uint64, body [
 //
 // The scratch register s is 0 at the ordered access of an aligned address. For a misaligned one the
 // slow path sets it to (address & 15) - (16 - z), negative if the access ends within the granule and
-// positive if not; it is never 0, since 16 - z is a multiple of z. checked is the size of the
-// instruction's previous access: with the same one s already holds the answer.
-func (l *Arm64Lifter) hostAccess(out []string, a scalarAccess, s string, off int64, checked int) []string {
+// positive if not; it is never 0, since 16 - z is a multiple of z. known says that s holds the
+// answer for an address that is misaligned exactly if this one is, same that it is this address.
+// A 2-byte access needs no register for the first question.
+func (l *Arm64Lifter) hostAccess(out []string, a scalarAccess, s string, off int64, split splitKind, known, same bool) []string {
 	ind, addr, disp := a.indent, "["+a.addr+"]", ""
 	ordered, plain := "ldap", a.op
 	if a.op[0] == 's' {
@@ -133,16 +135,19 @@ func (l *Arm64Lifter) hostAccess(out []string, a scalarAccess, s string, off int
 		plain = a.op[:2] + "u" + a.op[2:]
 	}
 	size := accessSize(a.op, a.data)
-	if size == 1 {
+	if size == 1 || split == splitNever {
 		return append(out, ind+ordered+addr)
 	}
 
-	split := []string{ind + plain + " " + a.data + ", " + addr, ind + "dmb ishld"}
+	fenced := []string{ind + plain + " " + a.data + ", " + addr, ind + "dmb ishld"}
 	if a.op[0] == 's' {
-		split[0], split[1] = ind+"dmb ish", split[0]
+		fenced[0], fenced[1] = ind+"dmb ish", fenced[0]
+	}
+	if split == splitAlways {
+		return append(out, fenced...)
 	}
 	var decide []string
-	if checked != size {
+	if !same {
 		if off > 0 {
 			decide = append(decide, ind+"add "+s+", "+a.addr+", "+disp)
 		} else if off < 0 {
@@ -154,7 +159,9 @@ func (l *Arm64Lifter) hostAccess(out []string, a scalarAccess, s string, off int
 		}
 		decide = append(decide, ind+"and "+s+", "+from+", #15",
 			ind+"sub "+s+", "+s+", #"+strconv.Itoa(16-size))
-		out = append(out, ind+"and "+s+", "+a.addr+", #"+strconv.Itoa(size-1))
+		if !known && (size != 2 || !l.outOfLine) {
+			out = append(out, ind+"and "+s+", "+a.addr+", #"+strconv.Itoa(size-1))
+		}
 	}
 	l.labelCounter++
 	n := uitoa(l.labelCounter)
@@ -163,16 +170,20 @@ func (l *Arm64Lifter) hostAccess(out []string, a scalarAccess, s string, off int
 		out = append(out, ind+"cbz "+s+", "+fast)
 		out = append(out, decide...)
 		out = append(out, ind+"tbnz "+s+", #63, "+fast)
-		out = append(out, split...)
+		out = append(out, fenced...)
 		return append(out, ind+"b "+done, fast+":", ind+ordered+addr, done+":")
 	}
 	slow, over := "L_tso_slow_"+n, "L_tso_split_"+n
 	l.slowPaths = append(l.slowPaths, slow+":")
 	l.slowPaths = append(l.slowPaths, decide...)
 	l.slowPaths = append(l.slowPaths, ind+"tbz "+s+", #63, "+over, ind+"b "+fast, over+":")
-	l.slowPaths = append(l.slowPaths, split...)
+	l.slowPaths = append(l.slowPaths, fenced...)
 	l.slowPaths = append(l.slowPaths, ind+"b "+done)
-	return append(out, ind+"cbnz "+s+", "+slow, fast+":", ind+ordered+addr, done+":")
+	test := ind + "cbnz " + s + ", "
+	if size == 2 {
+		test = ind + "tbnz " + a.addr + ", #0, "
+	}
+	return append(out, test+slow, fast+":", ind+ordered+addr, done+":")
 }
 
 // memOperand returns the memory operand of inst if it has exactly one.
@@ -253,7 +264,14 @@ func isBranch(code string) bool {
 func retargetLea(ea []string, desc Arm64RegDesc) bool {
 	last := len(ea) - 1
 	op, operands, ok := strings.Cut(ea[last], " x16, ")
-	if !ok || strings.HasPrefix(op, "    movz") || strings.HasPrefix(op, "    movk") {
+	switch strings.TrimSpace(op) {
+	case "add", "sub", "lsl":
+	case "mov":
+		ok = ok && operands[0] == 'x'
+	default:
+		return false
+	}
+	if !ok {
 		return false
 	}
 	dst := desc.X

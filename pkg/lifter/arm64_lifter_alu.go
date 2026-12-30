@@ -375,8 +375,11 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 	src := inst.Inst.Args[1]
 	flags := !inst.SkipFlags
 	compareOnly := op == x86asm.CMP || op == x86asm.TEST
-	if compareOnly && !flags {
-		return lines, nil // nothing observable
+	if deadCompare(inst) {
+		if mem, ok := memOperand(inst.Inst); ok { // the access can still fault
+			lines = append(lines, readMemTo(mem, nextPC, defMemSz(inst), "xzr", "wzr")...)
+		}
+		return lines, nil
 	}
 
 	size := 0
@@ -395,6 +398,12 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 	} else {
 		lines = append(lines, l.emitUnsupported(inst, "unsupported alu dst")...)
 		return lines, nil
+	}
+
+	if compareOnly && size < 4 {
+		if out, ok := l.liftNarrowCompare(inst, nextPC, lines); ok {
+			return out, nil
+		}
 	}
 
 	// a: the destination value (pinned register for 32/64-bit registers, else x17/w17; x16
@@ -438,6 +447,12 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 	armOp := map[x86asm.Op]string{x86asm.ADD: "add", x86asm.SUB: "sub", x86asm.CMP: "sub",
 		x86asm.AND: "and", x86asm.TEST: "and", x86asm.OR: "orr", x86asm.XOR: "eor"}[op]
 	logical := !isAddSub
+	if imm, isImm := src.(x86asm.Imm); isImm && isAddSub && size >= 4 && imm < 0 && imm >= -4095 {
+		// a + -n is a - n with the same NZCV: ADDS and SUBS then add the same two numbers.
+		lines = lines[:len(lines)-len(rb)]
+		b = "#" + itoa(-int64(imm))
+		armOp = map[string]string{"add": "sub", "sub": "add"}[armOp]
+	}
 
 	// res: where the result is computed ("" for CMP/TEST).
 	res := a
@@ -459,10 +474,14 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 			lines = append(lines, fmt.Sprintf("    %s %s, %s, %s", armOp, res, a, b))
 		case compareOnly && armOp == "and":
 			lines = append(lines, fmt.Sprintf("    tst %s, %s", a, b))
+		case compareOnly && armOp == "add":
+			lines = append(lines, fmt.Sprintf("    cmn %s, %s", a, b))
 		case compareOnly:
 			lines = append(lines, fmt.Sprintf("    cmp %s, %s", a, b))
 		case armOp == "and":
 			lines = append(lines, fmt.Sprintf("    ands %s, %s, %s", res, a, b))
+		case op == x86asm.XOR && a == b: // zero, and the flags of zero
+			lines = append(lines, fmt.Sprintf("    ands %s, %szr, %szr", res, a[:1], a[:1]))
 		case logical: // ORR/EOR have no flag-setting form
 			lines = append(lines, fmt.Sprintf("    %s %s, %s, %s", armOp, res, a, b),
 				fmt.Sprintf("    tst %s, %s", res, res))
@@ -522,6 +541,63 @@ func (l *Arm64Lifter) liftArith(inst disasm.Instruction, nextPC uint64, lines []
 		lines = append(lines, wc...)
 	}
 	return lines, nil
+}
+
+// liftNarrowCompare lowers the common 8- and 16-bit TEST and CMP: against an immediate, or TEST of a
+// register with itself. The operand's bits stay where they are in the register or are loaded
+// zero-extended, which gives ZF, and CF for CMP; N is then the sign only if the top bit of the
+// result is known to be clear, so the short forms need SF dead (CMP also OF) or a mask without
+// that bit. A comparison with 0 leaves CF = OF = 0 like TEST.
+func (l *Arm64Lifter) liftNarrowCompare(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, bool) {
+	size, shift, reg := 0, 0, "w17"
+	mem, isMem := inst.Inst.Args[0].(x86asm.Mem)
+	if isMem {
+		size = defMemSz(inst)
+	} else {
+		d := arm64RegMap[inst.Inst.Args[0].(x86asm.Reg)]
+		size, reg = d.Size, d.W
+		if d.IsHigh8 {
+			shift = 8
+		}
+	}
+	all := uint64(1)<<(8*size) - 1
+	mask := all
+	test := inst.Inst.Op == x86asm.TEST
+	if imm, ok := inst.Inst.Args[1].(x86asm.Imm); ok {
+		mask = uint64(imm) & all
+	} else if inst.Inst.Args[1] != inst.Inst.Args[0] || !test {
+		return lines, false
+	}
+	switch {
+	case mask == 0 && test:
+		return lines, false
+	case mask == 0:
+		mask, test = all, true
+	case !test && !(inst.SignDead && inst.OverflowDead),
+		test && mask != all && mask > all>>1 && !inst.SignDead:
+		return lines, false
+	}
+	if isMem {
+		lines = append(lines, readMemTo(mem, nextPC, size, "x17", "w17")...)
+	}
+	l.cpol = carryClear
+	switch {
+	case !test:
+		l.cpol = carrySub
+		if !isMem {
+			rc, _ := readRegTo(inst.Inst.Args[0].(x86asm.Reg), "x17", "w17")
+			lines = append(lines, rc...)
+		}
+		if mask <= 4095 {
+			return append(lines, "    cmp w17, #"+uitoa(mask)), true
+		}
+		return append(append(lines, loadImm32("w0", uint32(mask))...), "    cmp w17, w0"), true
+	case mask == all && !inst.SignDead:
+		return append(lines, "    sbfx w17, "+reg+", #"+itoa(int64(shift))+", #"+itoa(int64(8*size)), "    tst w17, w17"), true
+	case isBitmaskImm(mask<<shift, 4):
+		return append(lines, "    tst "+reg+", "+bitmaskImm(mask<<shift, 4)), true
+	}
+	return append(append(lines, loadImm32("w0", uint32(mask<<shift))...), "    tst "+reg+", w0"), true
 }
 
 // unaryOperand loads the operand of a one-operand integer instruction: the pinned register for

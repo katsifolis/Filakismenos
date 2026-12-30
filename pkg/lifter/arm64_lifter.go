@@ -201,6 +201,7 @@ type Arm64Lifter struct {
 	// outOfLine collects the rare forms of ordered accesses in slowPaths (SetOutOfLine).
 	outOfLine bool
 	slowPaths []string
+	run       blockRun // see FinishBlock
 	// textCache memoizes the x86 text of instructions for the assembly comments. The same
 	// encoding repeats throughout a module and x86asm's formatting is expensive. x86asm's
 	// argument types (Reg, Mem, Rel, Imm) are all comparable, so Inst is a valid map key.
@@ -308,6 +309,7 @@ func (l *Arm64Lifter) liftRet(inst disasm.Instruction, fn *disasm.Function, line
 		imm16 = uint64(uint16(imm))
 	}
 	pop := 8 + imm16
+	lines = append(lines, l.normalizeCarry()...) // the flags reach the caller
 	lines = append(lines,
 		"    ldp x30, x17, [sp], #16",
 		"    sub x17, x17, x26",
@@ -520,13 +522,7 @@ func loadImm32(reg string, val uint32) []string {
 	if val <= 0xffff {
 		return []string{"    mov " + reg + ", #0x" + hexStr(uint64(val))}
 	}
-	low := val & 0xffff
-	hi := (val >> 16) & 0xffff
-	res := []string{"    movz " + reg + ", #0x" + hexStr(uint64(low))}
-	if hi != 0 {
-		res = append(res, "    movk "+reg+", #0x"+hexStr(uint64(hi))+", lsl #16")
-	}
-	return res
+	return loadImmChunks(reg, uint64(val), 4)
 }
 
 // loadImm64 generates instructions to load an arbitrary 64-bit immediate into a register.
@@ -540,21 +536,42 @@ func loadImm64(reg string, val uint64) []string {
 	if val <= 0xffff {
 		return []string{"    movz " + reg + ", #0x" + hexStr(val)}
 	}
-	var lines []string
-	first := true
-	for shift := 0; shift < 64; shift += 16 {
-		chunk := (val >> shift) & 0xffff
+	return loadImmChunks(reg, val, 8)
+}
+
+// loadImmChunks starts with zeros (MOVZ) or ones (MOVN), whichever requires fewer patches.
+func loadImmChunks(reg string, val uint64, size int) []string {
+	var nonzero, nonones int
+	for shift := 0; shift < size*8; shift += 16 {
+		chunk := uint16(val >> shift)
 		if chunk != 0 {
-			if first {
-				lines = append(lines, "    movz "+reg+", #0x"+hexStr(chunk)+", lsl #"+itoa(int64(shift)))
-				first = false
-			} else {
-				lines = append(lines, "    movk "+reg+", #0x"+hexStr(chunk)+", lsl #"+itoa(int64(shift)))
+			nonzero++
+		}
+		if chunk != 0xffff {
+			nonones++
+		}
+	}
+	fill, op := uint16(0), "movz"
+	if nonones < nonzero {
+		fill, op = 0xffff, "movn"
+	}
+	if min(nonzero, nonones) > 1 && isBitmaskImm(val, size) {
+		return []string{"    orr " + reg + ", " + reg[:1] + "zr, " + bitmaskImm(val, size)}
+	}
+	var lines []string
+	for shift := 0; shift < size*8; shift += 16 {
+		chunk := uint16(val >> shift)
+		if chunk != fill {
+			imm := chunk
+			if op == "movn" {
+				imm = ^imm
 			}
+			lines = append(lines, "    "+op+" "+reg+", #0x"+hexStr(uint64(imm))+", lsl #"+itoa(int64(shift)))
+			op = "movk"
 		}
 	}
 	if len(lines) == 0 {
-		lines = append(lines, "    mov "+reg+", #0")
+		return []string{"    movn " + reg + ", #0, lsl #0"}
 	}
 	return lines
 }
@@ -855,9 +872,19 @@ func invertArm64Cond(cond string) string {
 // LiftInstructionToBuf translates a single x86 instruction into ARM64 assembly instructions.
 func (l *Arm64Lifter) LiftInstructionToBuf(inst disasm.Instruction, nextPC uint64, fn *disasm.Function, dst []string) ([]string, error) {
 	start := len(dst)
+	lines, err := l.LowerInstruction(inst, nextPC, fn, dst)
+	if err == nil && !l.noTSO {
+		lines = l.applyTSO(inst, nextPC, lines, start)
+	}
+	return lines, err
+}
+
+// LowerInstruction is LiftInstructionToBuf with plain accesses in place of ordered ones, for FinishBlock.
+func (l *Arm64Lifter) LowerInstruction(inst disasm.Instruction, nextPC uint64, fn *disasm.Function, dst []string) ([]string, error) {
+	start := len(dst)
 	lines, err := l.liftInstructionInternal(inst, nextPC, fn, dst)
 	if err == nil && inst.Inst.Op == x86asm.CALL {
-		// Flags are dead after a call (System V ABI); any sense is consistent.
+		// The callee returns in the block-boundary sense.
 		l.cpol = carrySub
 	}
 	if err == nil {
@@ -869,9 +896,6 @@ func (l *Arm64Lifter) LiftInstructionToBuf(inst disasm.Instruction, nextPC uint6
 		}
 		lines = dropDeadVecWrites(lines, start, dead)
 		lines = fixUpperHalves(inst.Inst, lines, start, ymmFn, dead)
-		if !l.noTSO {
-			lines = l.applyTSO(inst, nextPC, lines, start)
-		}
 	}
 	return lines, err
 }
@@ -1216,6 +1240,9 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		if mem.Base == x86asm.EIP {
 			mem.Base = x86asm.RIP
 		}
+		if (mem.Base == x86asm.RIP) && desc.Size == 8 && inst.Inst.AddrSize != 32 {
+			return append(lines, computeEffAddr(mem, nextPC, desc.X)...), nil
+		}
 		ea := computeEffAddr(mem, nextPC, "x16")
 		if (desc.Size == 4 || desc.Size == 8 && inst.Inst.AddrSize != 32) && retargetLea(ea, desc) {
 			return append(lines, ea...), nil
@@ -1337,6 +1364,9 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 			lines = append(lines, l.branchTo(fn, target)...)
 			return lines, nil
 		}
+		if !inst.CarryDead { // wherever it goes, also through the runtime
+			lines = append(lines, l.normalizeCarry()...)
+		}
 		// emitLocalJumpTable dispatches an indirect jump to a block of the function. The table
 		// targets start in the block-boundary carry sense, and the flags (which may be live into
 		// them) survive the dispatch: the range check saves and restores NZCV, the block compare
@@ -1389,9 +1419,6 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 			if len(targets) == 0 {
 				return
 			}
-			if !inst.CarryDead {
-				lines = append(lines, l.normalizeCarry()...)
-			}
 			outside := fmt.Sprintf("L_fn_0x%x_outside_0x%x", fn.EntryAddr, inst.Address)
 			skipLocal := fmt.Sprintf("L_fn_0x%x_not_local_0x%x", fn.EntryAddr, inst.Address)
 			lines = append(lines, "    mrs x17, nzcv")
@@ -1435,6 +1462,8 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		return lines, nil
 
 	case x86asm.CALL:
+		// The flags reach the callee in the block-boundary sense, and come back in it.
+		lines = append(lines, l.normalizeCarry()...)
 		if rel, ok := args[0].(x86asm.Rel); ok {
 			target := uint64(int64(nextPC) + int64(rel))
 			lines = append(lines, "    sub x26, x26, #8")
