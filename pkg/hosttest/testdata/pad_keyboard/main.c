@@ -17,6 +17,8 @@ volatile int g_ps4_gnm_gpu_capture_request;
 
 void ps4_metal_screen_request_close(void) { abort(); }
 void ps4_metal_screen_request_terminate(void) { abort(); }
+struct OrbisPadData;
+void ps4_graphics_panel_pad(struct OrbisPadData *pad) { (void)pad; } // no panel
 
 // macOS virtual key codes (HIToolbox kVK_*).
 enum {
