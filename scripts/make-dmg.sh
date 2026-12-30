@@ -14,8 +14,9 @@ grep -q "FILAKISMENOS_VERSION \"$VERSION\"" pkg/runtime/modules/libSceVideoOut/p
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export TMPDIR="$WORK/"
-# For every macOS the app runs on, and without the paths of this Mac.
-export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="-ffile-prefix-map=$REPO=."
+# For every macOS the app runs on, and without the paths of this Mac. No dates in the libraries: the
+# player's shader cache is valid for one libspirv-cross.a only (gcn_build_id.cmake).
+export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="-ffile-prefix-map=$REPO=." ZERO_AR_DATE=1
 git submodule update --init --recursive
 # Libraries of an earlier build may be for a newer macOS.
 make -C 3rdparty/spirv-cross clean >/dev/null

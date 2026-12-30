@@ -18,7 +18,7 @@ We do not help with getting either.
 - The app refuses an incomplete dump and says which file is missing or cut off.
 - **Cancel** stops a search or a build. **Build Again** builds the game anew, for example after you replaced `libSceNgs2.sprx`.
 
-To update, replace the app and click **Set Up and Play**. macOS may ask you to allow the new version as well (steps 2 and 3 below). Saves and the shader cache stay.
+To update, replace the app and click **Set Up and Play**. macOS may ask you to allow the new version as well (steps 2 and 3 below). Saves stay. The shaders are compiled again, so every place stutters once more the first time.
 
 ## Requirements
 
