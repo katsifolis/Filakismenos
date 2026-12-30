@@ -104,6 +104,7 @@ typedef struct RecompUnresolvedSym {
 void recomp_register_unresolved(uint64_t addr, const char *nid, const char *sym_name, const char *lib_name);
 const RecompUnresolvedSym *recomp_lookup_unresolved(uint64_t addr);
 void recomp_unimplemented_shim(GuestContext *ctx, const char *shim_name);
+void recomp_left_out_shim(GuestContext *ctx, const char *shim_name);
 void shim_unresolved_stub(GuestContext *ctx);
 void recomp_unsupported_instruction(uint64_t rip, uint64_t fn_entry, const char *inst_str);
 

@@ -335,6 +335,22 @@ void recomp_unimplemented_shim(GuestContext *ctx, const char *shim_name) {
   }
 }
 
+// A function of a runtime module that is not in this build, because the program imports nothing from
+// it. It was reached another way (by name at run time): there is no answer to give, so stop.
+void recomp_left_out_shim(GuestContext *ctx, const char *shim_name) {
+  uint64_t caller_rip = 0;
+  if (ctx && ctx->mem_base && ctx->rsp + 8 <= ctx->mem_size) {
+    caller_rip = *(uint64_t *)(ctx->mem_base + ctx->rsp);
+  }
+  fprintf(stderr,
+          "[ps4-recomp] ERROR: Called host shim '%s', whose module was left out of this build "
+          "because the program does not import it (caller RIP=0x%llx). Stopping.\n",
+          shim_name, (unsigned long long)caller_rip);
+  recomp_dump_guest_context(ctx);
+  fflush(stderr);
+  abort();
+}
+
 void recomp_register_fn(uint64_t guest_addr, recomp_fn_t fn) {
   if (guest_addr >= (1ULL << 48)) {
     return;

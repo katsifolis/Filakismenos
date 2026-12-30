@@ -1037,6 +1037,13 @@ int main(int argc, char **argv) {
                              : strcmp(c, "unresolved-got") == 0 ? 0x560000ULL
                                                                 : 0x540030ULL);
     fail("the unresolved import returned");
+  } else if (strcmp(c, "left-out-shim") == 0) {
+    // guest_modules.c has weak fallbacks for both, as neither module is linked here. Only
+    // libSceFreeType is in LeftOutShims: its fallback reports and aborts.
+    void shim_scePadRead(GuestContext *), shim_FT_New_Face(GuestContext *);
+    expect("shim of a module that is not left out", call_shim(g_proc, shim_scePadRead, 0, 0, 0, 0, 0, 0, 0), 0);
+    call_shim(g_proc, shim_FT_New_Face, 0, 0, 0, 0, 0, 0, 0);
+    fail("the shim of a left-out module returned");
   } else if (strcmp(c, "entry-frame") == 0) {
     // A stack walker entered from the entry function must stop at the outermost frame record.
     recomp_setup_entry_args(g_proc, 0, NULL, 0);

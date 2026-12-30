@@ -531,6 +531,11 @@ func Execute(args []string) (err error) {
 	}
 
 	thirdPartyOutDir := filepath.Join(cfg.OutDir, "3rdparty")
+	if thirdparty.HasEmbedded() {
+		if err := dropUnpacked3rdParty(thirdPartyOutDir); err != nil {
+			return fmt.Errorf("failed to remove the 3rdparty libraries of an earlier build: %w", err)
+		}
+	}
 	register3rdPartyDir(thirdPartyOutDir)
 
 	gcnInc, gcnLib := findGcnRecompiler()
@@ -576,7 +581,7 @@ func Execute(args []string) (err error) {
 		seenInc[minimp3Inc] = true
 		runtimeIncludeDirs = append(runtimeIncludeDirs, minimp3Inc)
 	}
-	runtimeCFiles = dropUnusedLibraryModules(runtimeCFiles, hle.Imports)
+	runtimeCFiles, leftOutShims := dropUnusedLibraryModules(runtimeCFiles, hle.Imports)
 	slices.Sort(runtimeCFiles)
 	slices.Sort(runtimeIncludeDirs)
 
@@ -595,6 +600,7 @@ func Execute(args []string) (err error) {
 	em.Workers = cfg.Jobs
 	em.Funcs = funcs
 	em.HLE = hle
+	em.LeftOutShims = leftOutShims
 	cFiles, err := em.EmitAll(cfg.OutDir)
 	if err != nil {
 		return fmt.Errorf("failed to emit ARM64 assembly: %w", err)
@@ -992,23 +998,24 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 		logf("             FFmpeg: %s\n", strings.Join(append(slices.Clone(ffCflags), ffLibs...), " "))
 	}
 	// Try building with Ninja first if available
+	ninjaErr := errors.New("ninja: not found")
 	if ninjaPath := findNinja(); ninjaPath != "" {
 		logf("             ninja: %s\n", ninjaPath)
 		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, profile, asan, debug); err != nil {
-			logf("             ninja: cannot write build.ninja (%v); compiling with clang directly\n", err)
+			ninjaErr = fmt.Errorf("ninja: cannot write build.ninja (%w)", err)
 		} else {
 			err := runNinja(ctx, ninjaPath, outDir, numWorkers, progress)
 			if err == nil || errors.Is(err, errBuildCancelled) {
 				return err
 			}
-			logf("             ninja: build failed (%v); compiling with clang directly\n", err)
+			ninjaErr = fmt.Errorf("ninja: build failed (%w)", err)
 		}
-	} else {
-		logln("             ninja: not found; compiling with clang directly")
 	}
 	if profile != "" {
-		logln("             Warning: -profile needs ninja, compiling without it")
+		// Without the profile the game would be slower.
+		return fmt.Errorf("%w; the speed profile (-profile) needs ninja, see the messages above", ninjaErr)
 	}
+	logf("             %v; compiling with clang directly\n", ninjaErr)
 	total := int64(len(cFiles))
 	var finished atomic.Int64
 	fileDone := func() {
@@ -2115,6 +2122,16 @@ var (
 	custom3rdPartyMu   sync.Mutex
 	custom3rdPartyDirs []string
 )
+
+// dropUnpacked3rdParty removes the libraries an earlier build unpacked into dir. They may be those of
+// another version of ps4-recomp, and would be found before its own. A dir with the sources is a
+// checkout (-o in the repository) and stays.
+func dropUnpacked3rdParty(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "gcn-recompiler", "src")); err == nil {
+		return nil
+	}
+	return os.RemoveAll(dir)
+}
 
 func register3rdPartyDir(dir string) {
 	if dir == "" {

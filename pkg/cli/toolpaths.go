@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -98,17 +99,18 @@ func isModuleSource(file, module string) bool {
 }
 
 // dropUnusedLibraryModules leaves out the sources of the libraryModules the game imports nothing
-// from, so that it builds without FreeType and FFmpeg. The emitter's weak fallbacks stand in for
-// their shims.
-func dropUnusedLibraryModules(files []string, imports []emitter.ImportSymbol) []string {
-	return slices.DeleteFunc(files, func(file string) bool {
-		for module, shim := range libraryModules {
-			if isModuleSource(file, module) {
-				return !slices.ContainsFunc(imports, func(i emitter.ImportSymbol) bool { return strings.HasPrefix(i.Shim, shim) })
-			}
+// from, so that it builds without FreeType and FFmpeg. leftOut has how the names of their shims
+// start: the emitter's weak fallbacks stand in for them.
+func dropUnusedLibraryModules(files []string, imports []emitter.ImportSymbol) (kept, leftOut []string) {
+	for _, module := range slices.Sorted(maps.Keys(libraryModules)) {
+		shim := libraryModules[module]
+		if slices.ContainsFunc(imports, func(i emitter.ImportSymbol) bool { return strings.HasPrefix(i.Shim, shim) }) {
+			continue
 		}
-		return false
-	})
+		files = slices.DeleteFunc(files, func(file string) bool { return isModuleSource(file, module) })
+		leftOut = append(leftOut, shim)
+	}
+	return files, leftOut
 }
 
 // freeTypeFor and ffmpegFor are findFreeType and findFFmpeg for a build that has a source of a

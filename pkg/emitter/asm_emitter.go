@@ -83,7 +83,10 @@ type AsmEmitter struct {
 	Workers int
 	Funcs   []disasm.ReachableFunc
 	HLE     *HLEReport
-	bb60fps bool
+	// LeftOutShims are the name prefixes of the shims whose runtime modules are not in the build:
+	// their fallbacks stop the program.
+	LeftOutShims []string
+	bb60fps      bool
 	// unresolved describes every import slot (PLT stub and GOT slot address) that no host
 	// shim and no loaded module satisfies. Each one is bound to shim_unresolved_stub.
 	unresolved map[uint64]unresolvedImport
@@ -930,7 +933,11 @@ func (e *AsmEmitter) EmitGuestModules(path string) error {
 		if s == unresolvedStubShim {
 			continue
 		}
-		fmt.Fprintf(w, "__attribute__((weak)) void %s(GuestContext *ctx) { recomp_unimplemented_shim(ctx, %q); }\n", s, s)
+		fallback := "recomp_unimplemented_shim"
+		if slices.ContainsFunc(e.LeftOutShims, func(prefix string) bool { return strings.HasPrefix(s, prefix) }) {
+			fallback = "recomp_left_out_shim"
+		}
+		fmt.Fprintf(w, "__attribute__((weak)) void %s(GuestContext *ctx) { %s(ctx, %q); }\n", s, fallback, s)
 	}
 	w.WriteString("\n")
 

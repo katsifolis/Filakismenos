@@ -50,6 +50,7 @@ var boundaryOutputChecks = map[string][]string{
 	"unresolved-named":    {"Called unimplemented function 'sceRazorCpuInit' (NID: kgOk-kzW+8M, Lib: libSceFoo) at RIP=0x540030 "},
 	"unresolved-plt":      {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x540000 "},
 	"unresolved-got":      {"Called unimplemented function NID 'AbCdEfGhIjK' (Lib: libSceFoo) at RIP=0x560000 "},
+	"left-out-shim":       {"Called host shim 'shim_FT_New_Face', whose module was left out of this build ", "Called unimplemented host shim 'shim_scePadRead' "},
 	"crash":               {"In recompiled guest code (guest_crash+0x", "RBX=0xd001 RCX=", " R12=0xd00c R13=0xd00d R14=0xd00e R15=0xd00f "},
 }
 
@@ -318,6 +319,7 @@ func buildBoundaryHarness(t *testing.T) string {
 	// unresolvedTestELF: recomp_register_guest_modules registers its unresolved imports.
 	modPath := filepath.Join(dir, "guest_modules.c")
 	modEm := emitUnresolvedTestELF(unresolvedTestELF())
+	modEm.LeftOutShims = []string{"shim_FT_"}
 	modEm.Modules = []GuestModule{{FileName: "libFake.prx", StartAddr: 0x800000, EndAddr: 0x810000,
 		Segments: []*elfloader.Segment{{Vaddr: 0x800000, Memsz: 0x10000, Flags: elf.PF_R | elf.PF_X}}}}
 	if err := modEm.EmitGuestModules(modPath); err != nil {
@@ -374,6 +376,7 @@ func TestGuestStateBoundary(t *testing.T) {
 		{"unresolved-import-plt-reports", "unresolved-plt", nil, true},
 		{"unresolved-import-named-reports", "unresolved-named", nil, true},
 		{"unresolved-import-got-reports", "unresolved-got", nil, true},
+		{"left-out-shim-stops", "left-out-shim", nil, true},
 		{"exception-in-helper", "signal-in-helper", nil, false},
 		{"exception-after-helper", "signal-after-helper", nil, false},
 		{"exception-in-fiber/coroutines", "exception-fiber", nil, false},

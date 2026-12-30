@@ -3,10 +3,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -186,18 +188,18 @@ func TestLibraryModulesOnlyWhenImported(t *testing.T) {
 	font, player, pad := "b/runtime/modules/libSceFont/ps4_font.c", "b/runtime/modules/libSceAvPlayer/ps4_avplayer.cpp", "b/runtime/modules/libScePad/ps4_pad.c"
 	fontFt := "b/runtime/modules/libSceFontFt/ps4_font_ft.c" // needs no FreeType
 	for _, c := range []struct {
-		shims, want []string
+		shims, want, leftOut []string
 	}{
-		{[]string{"shim_scePadRead"}, []string{fontFt, pad}},
-		{[]string{"shim_scePadRead", "shim_sceFontOpenFontFile"}, []string{font, fontFt, pad}},
-		{[]string{"shim_sceAvPlayerInit"}, []string{player, fontFt, pad}},
+		{[]string{"shim_scePadRead"}, []string{fontFt, pad}, []string{"shim_sceAvPlayer", "shim_sceFont", "shim_FT_"}},
+		{[]string{"shim_scePadRead", "shim_sceFontOpenFontFile"}, []string{font, fontFt, pad}, []string{"shim_sceAvPlayer", "shim_FT_"}},
+		{[]string{"shim_sceAvPlayerInit"}, []string{player, fontFt, pad}, []string{"shim_sceFont", "shim_FT_"}},
 	} {
 		var imports []emitter.ImportSymbol
 		for _, s := range c.shims {
 			imports = append(imports, emitter.ImportSymbol{Shim: s})
 		}
-		if got := dropUnusedLibraryModules([]string{font, player, fontFt, pad}, imports); !slices.Equal(got, c.want) {
-			t.Errorf("imports %v: sources %v, want %v", c.shims, got, c.want)
+		if got, leftOut := dropUnusedLibraryModules([]string{font, player, fontFt, pad}, imports); !slices.Equal(got, c.want) || !slices.Equal(leftOut, c.leftOut) {
+			t.Errorf("imports %v: sources %v, left out %v; want %v, %v", c.shims, got, leftOut, c.want, c.leftOut)
 		}
 	}
 	if cflags, libs := freeTypeFor([]string{fontFt, pad}); cflags != nil || libs != nil {
@@ -205,5 +207,75 @@ func TestLibraryModulesOnlyWhenImported(t *testing.T) {
 	}
 	if cflags, libs := ffmpegFor([]string{font, pad}); cflags != nil || libs != nil {
 		t.Errorf("FFmpeg without libSceAvPlayer: %v %v", cflags, libs)
+	}
+}
+
+// A build with a profile ends with an error when ninja is missing or fails, and never goes on without
+// the profile. A build without one still compiles with clang directly.
+func TestProfileNeedsNinja(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS build path")
+	}
+	tool := func(name, script string) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	clang := tool("clang", `touch "$CLANG_RAN"`)
+	blocked := tool("ninja", "kill -9 $$")
+	damaged := tool("ninja", "")
+	if err := os.WriteFile(filepath.Join(damaged, "ninja"), []byte("\xcf\xfa\xed\xfe damaged"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, path, profile, want string }{
+		{"missing", clang, "p.profdata", "ninja: not found; the speed profile (-profile) needs ninja"},
+		{"killed", blocked + ":" + clang, "p.profdata", "ninja: build failed (signal: killed); the speed profile (-profile) needs ninja"},
+		{"cannot start", damaged + ":" + clang, "p.profdata", "exec format error); the speed profile (-profile) needs ninja"},
+		{"no profile", clang, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			ran := filepath.Join(out, "clang-ran")
+			t.Setenv("CLANG_RAN", ran)
+			t.Setenv("PATH", c.path+":/usr/bin:/bin") // no ninja in the last two
+			src := filepath.Join(out, "runtime", "a.c")
+			touch(t, src, 0o644)
+			err := compileParallel(context.Background(), []string{src}, out, nil, filepath.Join(out, "ps4_app"), 1, "2", c.profile, false, false, nil)
+			if c.want == "" {
+				if err != nil || !fileExists(ran) {
+					t.Errorf("without a profile: %v, clang ran: %v", err, fileExists(ran))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("err = %v, want %q", err, c.want)
+			}
+			if fileExists(ran) {
+				t.Error("clang was started without the profile")
+			}
+		})
+	}
+}
+
+// The libraries an earlier ps4-recomp unpacked into the output directory go, the sources of a
+// checkout stay.
+func TestDropUnpacked3rdParty(t *testing.T) {
+	unpacked := filepath.Join(t.TempDir(), "3rdparty")
+	touch(t, filepath.Join(unpacked, "gcn-recompiler", "libgcn_recompiler.a"), 0o644)
+	touch(t, filepath.Join(unpacked, "spirv-cross", "spirv_msl.hpp"), 0o644)
+	checkout := filepath.Join(t.TempDir(), "3rdparty")
+	touch(t, filepath.Join(checkout, "gcn-recompiler", "src", "a.cpp"), 0o644)
+	for _, dir := range []string{unpacked, checkout, filepath.Join(t.TempDir(), "none")} {
+		if err := dropUnpacked3rdParty(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fileExists(unpacked) {
+		t.Error("the libraries of the earlier build are still there")
+	}
+	if !fileExists(filepath.Join(checkout, "gcn-recompiler", "src", "a.cpp")) {
+		t.Error("the sources of the checkout are gone")
 	}
 }
