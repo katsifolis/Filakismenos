@@ -14,6 +14,7 @@ We do not help with getting either.
 - Drop the folder of your game on the window and click one button, **Set Up and Play**. The game starts when it is built; from then on the button says **Play**.
 - No Homebrew and no packages any more. What the build needs is in the app, except Apple's command line tools: if they are missing, the app starts their installation.
 - Far shorter freezes after loading a save.
+- No more flicker the first time you see a place: before, objects and light were left out for some frames until their shader was compiled. Now the game waits for it, so it can stutter a little longer there.
 - If a part of the build does not work, it stops and says so. Before, it could end with a slower game.
 - The app refuses an incomplete dump and says which file is missing or cut off.
 - **Cancel** stops a search or a build. **Build Again** builds the game anew, for example after you replaced `libSceNgs2.sprx`.

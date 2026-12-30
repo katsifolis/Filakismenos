@@ -234,6 +234,7 @@ func playEnvironment(game: URL) -> [String: String] {
         "PS4_PRO": "1", "PS4_UPSCALE": "off", "PS4_FPS_CAP": "30",
         "PS4_GNM_METAL": "4", "PS4_GNM_CP_THREAD": "1", "PS4_GNM_METAL_THREAD": "1",
         "PS4_GNM_NO_ASYNC_SNAPSHOT": "1", // with the snapshots on, the picture goes black at some camera angles
+        "PS4_GNM_SYNC_COMPILE": "1", // otherwise objects and light are left out until their shader is compiled
         "PS4_SPIN_SLEEP_NS": "50000", "PS4_EFFICIENCY_THREADS": "workerThread", "PS4_EFFICIENCY_LATE": "1",
         "PS4_NGS2_REVERB": "1",
     ]) { $1 }
