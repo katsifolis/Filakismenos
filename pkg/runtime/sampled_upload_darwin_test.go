@@ -16,7 +16,7 @@ func TestMetalSampledTextureUpload(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "sampled-upload")
 	cmd := exec.Command(clang, "-std=c++17", "-fobjc-arc", "-O2", "-Wl,-dead_strip",
 		"-Imodules/libSceGnmDriver", "-Icore", metalTestSource(t, "sampled_upload.mm"),
-		"modules/libSceGnmDriver/ps4_gnm_resources.mm",
+		"modules/libSceGnmDriver/ps4_gnm_resources.mm", "modules/libSceGnmDriver/ps4_gnm_membudget.c",
 		"-framework", "Metal", "-framework", "Foundation", "-o", bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build native Metal regression: %v\n%s", err, out)

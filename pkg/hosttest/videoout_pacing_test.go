@@ -22,8 +22,9 @@ func TestVideoOutPacing(t *testing.T) {
 // TestVideoOutFPSCap runs testdata/videoout_fps_cap/main.c: PS4_FPS_CAP=30 through the real flip path.
 func TestVideoOutFPSCap(t *testing.T) {
 	bin := buildHostCFlags(t, "videoout_fps_cap",
-		[]string{"-I../runtime/kernel/equeue", "-I../runtime/modules/libkernel"},
+		[]string{"-I../runtime/kernel/equeue", "-I../runtime/modules/libkernel", "-I../runtime/kernel/threading"},
 		"../runtime/modules/libSceVideoOut/ps4_videoout.c",
-		"../runtime/modules/libSceVideoOut/ps4_vblank_clock.c")
+		"../runtime/modules/libSceVideoOut/ps4_vblank_clock.c",
+		"../runtime/kernel/threading/ps4_core_placement.c")
 	runHostCases(t, bin, []string{"fast-guest", "slow-guest", "uncapped", "unknown-value", "close-while-held"})
 }
