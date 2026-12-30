@@ -1227,6 +1227,23 @@ struct GfxStream {
     CeState ce;
 };
 
+// The graphics queue gave a signal (a label or a write): a compute queue that waited for it continues here, as on the
+// console, where the queues run side by side. Its work then lies between the graphics work before and after the signal.
+// (Until then it continued only when the graphics queue stopped or ended: The Last Guardian signals its image effects
+// before the shadow maps, and they ran after them.) PS4_GNM_COMPUTE_AT_SIGNAL: 1, 0, or alt = on in the odd 5 s blocks
+// of the uptime (tests).
+static void ResumeComputeQueues(bool give_up = true);
+static void ComputeAtSignal() {
+    static const int mode = [] {
+        const char *e = getenv("PS4_GNM_COMPUTE_AT_SIGNAL");
+        return !e ? 0 : !strcmp(e, "alt") ? 2 : atoi(e) != 0;
+    }();
+    if (!mode || (mode == 2 && !(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 5000000000ull & 1))) return;
+    // Never gives a wait up here: in a slow frame (shaders being compiled) the signal may still be ahead in the
+    // graphics queue's own command buffer.
+    ResumeComputeQueues(false);
+}
+
 // Runs the stream until it finishes (true) or a WAIT_REG_MEM suspends it (false).
 static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
     CeState *ce = &st.ce;
@@ -1328,14 +1345,17 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
             case PM4_OP_EVENT_WRITE_EOP:
                 if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
                 HandleEventWriteEop(ctx, payload, payload_dw, PS4_GNM_EVENT_GFX_EOP);
+                ComputeAtSignal();
                 break;
             case PM4_OP_RELEASE_MEM:
                 if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
                 HandleReleaseMem(ctx, payload, payload_dw, PS4_GNM_EVENT_GFX_EOP);
+                ComputeAtSignal();
                 break;
             case PM4_OP_EVENT_WRITE_EOS:
                 if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
                 HandleEventWriteEos(ctx, payload, payload_dw);
+                ComputeAtSignal();
                 break;
             case PM4_OP_ACQUIRE_MEM:
                 ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
@@ -1362,6 +1382,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
             case PM4_OP_WRITE_DATA:
                 if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueGfx);
                 HandleWriteData(ctx, payload, payload_dw);
+                ComputeAtSignal();
                 break;
             case PM4_OP_DMA_DATA:
                 HandleDmaData(ctx, payload, payload_dw);
@@ -1715,9 +1736,9 @@ static void RunComputeQueue(uint32_t slot, bool force) {
     }
 }
 
-// Continues suspended compute queues whose wait is satisfied (or timed out). Called with
+// Continues suspended compute queues whose wait is satisfied (or, with give_up, timed out). Called with
 // g_state.mutex held.
-static void ResumeComputeQueues() {
+static void ResumeComputeQueues(bool give_up) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (uint32_t slot = 0; slot < kMaxComputeQueues; ++slot) {
         ComputeQueueState &q = g_cq[slot];
@@ -1727,7 +1748,7 @@ static void ResumeComputeQueues() {
         const ps4gnm_ib::Frame &f = sub.frames.back();
         const uint32_t payload_dw = ((f.words[f.pc] >> 16) & 0x3FFF) + 1;
         const bool ready = WaitRegMemReady(sub.ctx, &f.words[f.pc + 1], payload_dw);
-        if (!ready && !q.TimedOut(now, kComputeWaitLimitMs * 1000000ull)) continue;
+        if (!ready && (!give_up || !q.TimedOut(now, kComputeWaitLimitMs * 1000000ull))) continue;
         if (ready) q.suspended_at = 0;
         RunComputeQueue(slot, !ready);
         g_queue_progress++;

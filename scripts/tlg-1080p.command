@@ -77,6 +77,7 @@ case ${1:-play} in
         export PS4_PRO=${TLG_PRO:-1} PS4_GNM_METAL=4 PS4_GNM_ASYNC_COMPUTE=0 PS4_UPSCALE=off
         # A cold cache can skip one-time shadow draws while pipelines compile.
         export PS4_GNM_SYNC_COMPILE=1
+        export PS4_GNM_COMPUTE_AT_SIGNAL=1 # image effects start when the game signals them, not after all shadow maps
         export PS4_GNM_NO_ASYNC_SNAPSHOT=1 # with the snapshots on, the picture goes black at some camera angles
         unset PS4_UPSCALE_FACTOR
         app=1080p/m4_app

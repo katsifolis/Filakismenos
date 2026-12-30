@@ -235,6 +235,7 @@ func playEnvironment(game: URL) -> [String: String] {
         "PS4_GNM_METAL": "4", "PS4_GNM_CP_THREAD": "1", "PS4_GNM_METAL_THREAD": "1",
         "PS4_GNM_NO_ASYNC_SNAPSHOT": "1", // with the snapshots on, the picture goes black at some camera angles
         "PS4_GNM_SYNC_COMPILE": "1", // otherwise objects and light are left out until their shader is compiled
+        "PS4_GNM_COMPUTE_AT_SIGNAL": "1", // image effects start when the game signals them, not after all shadow maps
         "PS4_SPIN_SLEEP_NS": "50000", "PS4_EFFICIENCY_THREADS": "workerThread", "PS4_EFFICIENCY_LATE": "1",
         "PS4_NGS2_REVERB": "1",
     ]) { $1 }
