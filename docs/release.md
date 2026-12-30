@@ -14,6 +14,8 @@ We do not help with getting either.
 - Drop the folder of your game on the window and click one button, **Set Up and Play**. The game starts when it is built; from then on the button says **Play**.
 - No Homebrew and no packages any more. What the build needs is in the app, except Apple's command line tools: if they are missing, the app starts their installation.
 - If a part of the build does not work, it stops and says so. Before, it could end with a slower game.
+- The app refuses an incomplete dump and says which file is missing or cut off.
+- **Cancel** stops a search or a build. **Build Again** builds the game anew, for example after you replaced `libSceNgs2.sprx`.
 
 To update, replace the app and click **Set Up and Play**. macOS may ask you to allow the new version as well (steps 2 and 3 below). Saves and the shader cache stay.
 
@@ -21,7 +23,7 @@ To update, replace the app and click **Set Up and Play**. macOS may ask you to a
 
 - A Mac with Apple Silicon and Metal 4, macOS 26 or later. Tested only on a MacBook Air M4 with 16 GB and macOS 27.
 - Apple's command line tools 26 or later, free, more than 1 GB. The app offers to install them.
-- 6 GB of free disk space, besides the game itself: the build takes 1.2 GB, the rest is room for the shader cache.
+- 6 GB of free disk space, besides the game itself: the build takes 1.2 GB, the rest is room for the shader cache. Building again needs 2 GB.
 
 ## Install
 
