@@ -48,7 +48,6 @@ func executableProblem(_ file: URL) -> String? {
         return "\(file.lastPathComponent) cannot be read."
     }
     let d = [UInt8](head), size = (try? handle.seekToEnd()) ?? 0
-    // ps4-recomp takes a file that ends too early without a word
     func cutOff(_ segments: [(at: Int, size: Int)]) -> String? {
         segments.contains { $0.at &+ $0.size > size } ? "\(file.lastPathComponent) is cut off. The dump is incomplete: copy it again." : nil
     }
@@ -220,13 +219,10 @@ func macChecks() -> [Check] {
 // MARK: Build and play
 
 func buildArguments(game: URL, module: URL?, resources: URL) -> [String] {
-    var a = ["build", game.path, "-o", support.appending(path: "build").path, "--json",
-             "--patches", resources.appending(path: "CUSA03627-01.00.xml").path, "--patch", "PAUSE in busy-wait loops"]
-    if let module { a += ["--system-module", module.path] }
-    // A profile of the renderer's hot paths; only a compiler at least as new as the one that wrote it reads it.
-    let profile = resources.appending(path: "render.profdata").path
-    if run("/usr/bin/xcrun", ["llvm-profdata", "show", profile]).ok { a += ["--profile", profile] }
-    return a
+    // render.profdata: a profile of the renderer's hot paths. ps4-recomp stops if the compiler cannot read it.
+    ["build", game.path, "-o", support.appending(path: "build").path, "--json",
+     "--patches", resources.appending(path: "CUSA03627-01.00.xml").path, "--patch", "PAUSE in busy-wait loops",
+     "--profile", resources.appending(path: "render.profdata").path] + (module.map { ["--system-module", $0.path] } ?? [])
 }
 
 func playEnvironment(game: URL) -> [String: String] {
@@ -339,7 +335,6 @@ struct Event: Decodable {
         status = "Starting"
         var error: String?, done = false
         do {
-            let module = module
             // Without ninja there is no fast build of the game.
             let ninja = resources.appending(path: "bin/ninja").path
             let ninjaStarts = await Task.detached { run(ninja, ["--version"]).ok }.value
@@ -347,15 +342,13 @@ struct Event: Decodable {
                 throw Problem(errorDescription: "A part of the app (ninja) is missing or does not start. Drag the app from the disk image to Applications again.")
             }
             p.executableURL = resources.appending(path: "ps4-recomp")
-            p.arguments = await Task.detached { buildArguments(game: game, module: module, resources: resources) }.value
+            p.arguments = buildArguments(game: game, module: module, resources: resources)
             p.environment = toolEnvironment
             p.standardOutput = out
             let log = try log(buildLog)
             p.standardError = log
             p.currentDirectoryURL = support
             try log.write(contentsOf: Data("ps4-recomp \(p.arguments!.joined(separator: " "))\n".utf8))
-            // ps4-recomp would go on with the libraries of the app version before
-            try? FileManager.default.removeItem(at: support.appending(path: "build/3rdparty"))
             if cancelled { throw CancellationError() }
             try p.run()
             for try await line in out.fileHandleForReading.bytes.lines {

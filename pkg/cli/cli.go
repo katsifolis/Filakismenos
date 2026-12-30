@@ -393,6 +393,11 @@ func Execute(args []string) (err error) {
 
 	totalStart := time.Now()
 	logln(banner)
+	if cfg.Compile && cfg.Profile != "" {
+		if err := checkProfile(cfg.Profile); err != nil {
+			return err
+		}
+	}
 
 	// Step 1: Load ELF
 	stepStart := time.Now()
@@ -895,6 +900,17 @@ type buildResult struct {
 	BuiltWith string `json:"built_with"`
 	// Patches are the names of the patch sets applied to the executable.
 	Patches []string `json:"patches,omitempty"`
+}
+
+// checkProfile returns an error if clang cannot read the profile. One that a newer clang wrote may
+// have a format it does not know.
+func checkProfile(profile string) error {
+	out, err := exec.Command("clang", "-fprofile-use="+profile, "-x", "c", "-c", os.DevNull, "-o", os.DevNull).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("the command line tools cannot read the speed profile (-profile). Update them in System Settings, General, Software Update (%w: %s)",
+			err, bytes.TrimSpace(out))
+	}
+	return nil
 }
 
 // ninjaStatus matches the "[done/total]" prefix of a ninja status line.

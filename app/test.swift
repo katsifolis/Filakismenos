@@ -233,13 +233,11 @@ func testTools() -> Int {
         try """
         #!/bin/sh
         \(interrupt.map { "trap '\($0)' INT" } ?? "")
-        echo build >> calls
-        [ -e build/3rdparty ] && echo old libraries >> calls
+        case "$*" in *"--profile "*) echo build >> calls ;; esac
         \(interrupt == nil ? "" : "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done")
         mkdir -p build/eboot.app/Contents/MacOS
         printf '#!/bin/sh\\necho play >> calls\\n' > build/eboot.app/Contents/MacOS/eboot
         chmod +x build/eboot.app/Contents/MacOS/eboot
-        mkdir -p build/3rdparty
         echo '{"event":"progress","stage":"compile","done":1,"total":2}'
         echo '\(result)'
         """.write(to: tool, atomically: true, encoding: .utf8)

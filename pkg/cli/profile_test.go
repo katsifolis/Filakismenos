@@ -5,6 +5,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -60,5 +61,32 @@ func TestParseProfile(t *testing.T) {
 	}
 	if cfg.Profile != prof || cfg.ElfPath != elf {
 		t.Errorf("profile %q, elf %q", cfg.Profile, cfg.ElfPath)
+	}
+}
+
+// A profile the compiler cannot read, here one of a later format, stops the build before it starts.
+func TestProfileCompilerCannotRead(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS build path")
+	}
+	profile, err := os.ReadFile("../../app/render.profdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkProfile("../../app/render.profdata"); err != nil {
+		t.Errorf("the app's own profile: %v", err)
+	}
+	profile[8] = 99 // the version of the format
+	dir := t.TempDir()
+	later, out := filepath.Join(dir, "later.profdata"), filepath.Join(dir, "out")
+	if err := os.WriteFile(later, profile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Execute([]string{"build", "../../hello_world.elf", "-o", out, "--profile", later})
+	if err == nil || !strings.Contains(err.Error(), "cannot read the speed profile") || !strings.Contains(err.Error(), "Update them") {
+		t.Errorf("err = %v", err)
+	}
+	if fileExists(out) {
+		t.Error("the build went on")
 	}
 }
