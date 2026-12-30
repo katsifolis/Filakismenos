@@ -24,14 +24,14 @@ It starts, saves, loads and plays with a DualShock 4 at the original resolution,
 ## Install
 
 1. Get the disk image from the [releases page](../../releases) and drag the app to Applications.
-2. Open it and allow it in the system settings: [step by step](docs/release.md).
-3. Choose the folder of your game dump, then **Build** and **Play**.
+2. Open it and allow it once in the system settings: [step by step](docs/release.md).
+3. Drop the folder of your game dump on the window and click **Set Up and Play**.
 
-You need the Xcode command line tools and `brew install ninja freetype ffmpeg`.
+If Apple's free command line tools are missing, the app starts their installation. Nothing else has to be installed.
 
 ## Build from source
 
-With [Go](https://go.dev) 1.27.1 or later and `brew install cmake ninja freetype ffmpeg`:
+With [Go](https://go.dev) 1.27.1 or later and `brew install cmake ninja`:
 
 ```bash
 git clone --recursive https://github.com/katsifolis/Filakismenos.git
