@@ -12,6 +12,7 @@ import re, subprocess, sys
 MAGIC = {
     b"\x4f\x15\x3d\x1d": "SELF executable", b"\x54\x14\xf5\xee": "SELF executable", b"\x7fCNT": "PKG", b"\x7fFIH": "PKG",
     b"PSAR": "PSARC archive", b"\x00PSF": "param.sfo", b"MTLB": "Metal library", b"\xcf\xfa\xed\xfe": "Mach-O binary",
+    b"\xca\xfe\xba\xbe": "universal Mach-O binary", b"\xca\xfe\xba\xbf": "universal Mach-O binary",
     b"!<arch>": "static library", b"\x03\x02\x23\x07": "SPIR-V", b"\xdc\xa2\x4d\x00": "trophy file", b"\xdc\xa2\x4d": "trophy file",
 }
 NAME = re.compile(r"(\.(sprx|prx|self|pkg|psarc|sfo|trp|gsc|metallib|mlib|spv|at9|dds|gnf|pem|p12|key)|guest_image[^/]*\.bin"

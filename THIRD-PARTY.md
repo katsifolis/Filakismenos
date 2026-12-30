@@ -15,7 +15,9 @@ Filakismenos is GPL-2.0-or-later ([LICENSE](LICENSE)) and a fork of [PS4Recomp](
 | [minimp3](https://github.com/lieff/minimp3) | Sound decoder | CC0-1.0 | `minimp3.txt` |
 | [D3D11 Fixed Function Tessellator Reference](https://github.com/microsoft/DirectX-Specs), Microsoft | Tessellation | MIT | `tessellator.txt` |
 | [vgmstream](https://github.com/vgmstream/vgmstream) | Coefficients of the VAG decoder | ISC | `vgmstream.txt` |
-| [ninja](https://ninja-build.org) 1.13.2, as a separate program | Runs the compilers | Apache-2.0 | `ninja.txt` |
+| [ninja](https://github.com/ninja-build/ninja) 1.13.2, as a separate program | Runs the compilers | Apache-2.0 | `ninja.txt` |
+| [emhash](https://github.com/ktprime/emhash), in ninja | Hash table | MIT | `emhash.txt` |
+| [rapidhash](https://github.com/Nicoshev/rapidhash), in ninja | Hash function | BSD-2-Clause | `rapidhash.txt` |
 | [Go](https://go.dev) runtime and standard library, [golang.org/x/arch](https://pkg.go.dev/golang.org/x/arch) | `ps4-recomp` | BSD-3-Clause | `go.txt`, `x-arch.txt` |
 
 FreeType and FFmpeg are not included and not needed for The Last Guardian. `ps4-recomp` takes them from Homebrew only for a game that uses the console's font or video player library.

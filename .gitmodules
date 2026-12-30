@@ -7,3 +7,6 @@
 [submodule "3rdparty/libatrac9"]
 	path = 3rdparty/libatrac9
 	url = https://github.com/shadps4-emu/ext-LibAtrac9
+[submodule "3rdparty/ninja"]
+	path = 3rdparty/ninja
+	url = https://github.com/ninja-build/ninja

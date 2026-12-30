@@ -33,6 +33,13 @@ swift app/icon.swift "$WORK/Filakismenos.iconset"
 iconutil -c icns "$WORK/Filakismenos.iconset" -o "$RES/Filakismenos.icns"
 cp app/Info.plist "$APP/Contents/"
 cp bin/ps4-recomp patches/CUSA03627-01.00.xml app/render.profdata LICENSE THIRD-PARTY.md "$RES/"
+# ninja runs the compilers on the player's Mac. It is built from a copy, with the tools of the system: with
+# re2c on the PATH, configure.py would write new files into its sources.
+mkdir "$RES/bin" "$WORK/ninja"
+git -C 3rdparty/ninja archive HEAD | tar -x -C "$WORK/ninja"
+(cd "$WORK/ninja" && PATH=/usr/bin:/bin python3 configure.py --bootstrap)
+strip -S -x "$WORK/ninja/ninja"
+cp "$WORK/ninja/ninja" "$RES/bin/"
 cp app/licenses/*.txt "$RES/licenses/"
 EXT=3rdparty/gcn-recompiler/externals
 cp $EXT/sirit/LICENSE.txt "$RES/licenses/sirit.txt"
@@ -43,6 +50,9 @@ cp $EXT/boost/LICENSE_1_0.txt "$RES/licenses/boost.txt"
 cp 3rdparty/libatrac9/LICENSE "$RES/licenses/libatrac9.txt"
 cp 3rdparty/minimp3/LICENSE "$RES/licenses/minimp3.txt"
 cp vendor/golang.org/x/arch/LICENSE "$RES/licenses/x-arch.txt"
+cp 3rdparty/ninja/COPYING "$RES/licenses/ninja.txt"
+sed -n '/^#pragma once/q;s|^// \{0,1\}||p' 3rdparty/ninja/src/third_party/emhash/hash_table8.hpp > "$RES/licenses/emhash.txt"
+sed -n '/^ \*\/$/q;s|^ \* \{0,1\}||p' 3rdparty/ninja/src/third_party/rapidhash/rapidhash.h > "$RES/licenses/rapidhash.txt"
 sed -n '/The MIT License (MIT)/,/^$/s,^// *,,p' pkg/runtime/modules/libSceGnmDriver/ps4_gnm_tessellator.mm > "$RES/licenses/tessellator.txt"
 cat > "$RES/SOURCE.txt" <<END
 Filakismenos $VERSION
@@ -50,9 +60,12 @@ Source: https://github.com/katsifolis/Filakismenos, tag v$VERSION, commit $(git 
 with its submodules (git clone --recursive), built by scripts/make-dmg.sh.
 END
 chmod -R u=rwX,go=rX "$APP"
+codesign --force --sign - "$RES/bin/ninja"
 codesign --force --sign - "$RES/ps4-recomp"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
+echo "ninja $("$RES/bin/ninja" --version)"
+scripts/check-app.sh "$APP"
 
 mkdir "$WORK/dmg"
 cp -R "$APP" "$WORK/dmg/"
