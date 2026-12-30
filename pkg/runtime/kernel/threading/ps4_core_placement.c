@@ -23,6 +23,7 @@
 #define CALM_PERIODS 20
 #define LATE_HOLD_NS 10000000000ull // raised this long after a late frame (PS4_EFFICIENCY_LATE)
 #define HOT_LEVEL 2                 // thermal pressure "heavy"
+#define OVERDUE_NS 40000000ull      // no flip for this long: the next frame is late (PS4_EFFICIENCY_LATE=1)
 #define ALT_NS 5000000000ull        // PS4_EFFICIENCY_LATE=alt: length of a block
 
 typedef struct Placed {
@@ -40,6 +41,7 @@ static bool g_ready, g_log;
 static enum { LATE_OFF, LATE_ON, LATE_ALT } g_late_rule;
 static int g_heat_token = -1;
 static _Atomic uint64_t g_late_ns; // the last late frame; 0: none
+static _Atomic uint64_t g_flip_ns; // the last flip; until the first one: when the placement started
 
 // The kqueue (+ 1) of a thread whose sleeps must be exact although its QoS class lets the system
 // delay them (BACKGROUND: 1 ms was measured to take up to 64 ms). A critical kevent timer is not
@@ -96,6 +98,14 @@ static void set_raised(Placed *p, bool raise) {
   if (g_log) fprintf(stderr, "[cores] %.3f %s %s\n", (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9, p->name, raise ? "raised" : "lowered");
 }
 
+void ps4_core_placement_flip(void) {
+  atomic_store_explicit(&g_flip_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
+}
+
+static bool overdue(uint64_t now) {
+  return g_late_rule == LATE_ON && now >= atomic_load_explicit(&g_flip_ns, memory_order_relaxed) + OVERDUE_NS;
+}
+
 void ps4_core_placement_late_frame(void) {
   atomic_store_explicit(&g_late_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
 }
@@ -104,6 +114,7 @@ void ps4_core_placement_late_frame(void) {
 static bool late_rule(uint64_t now) {
   if (g_late_rule == LATE_ALT) return now / ALT_NS & 1;
   if (g_late_rule == LATE_OFF) return false;
+  if (overdue(now)) return true;
   const uint64_t late_ns = atomic_load_explicit(&g_late_ns, memory_order_relaxed);
   uint64_t heat = 0;
   return late_ns && now < late_ns + LATE_HOLD_NS && notify_get_state(g_heat_token, &heat) == NOTIFY_STATUS_OK && heat >= HOT_LEVEL;
@@ -116,7 +127,14 @@ static void *placement_main(void *arg) {
   uint64_t last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   bool was_late = false;
   for (;;) {
-    nanosleep(&(struct timespec){0, PERIOD_NS}, NULL);
+    // a period, cut short when a frame becomes overdue that was not at its start
+    for (uint64_t now = last; now < last + PERIOD_NS;) {
+      const uint64_t due = atomic_load_explicit(&g_flip_ns, memory_order_relaxed) + OVERDUE_NS;
+      const uint64_t until = g_late_rule == LATE_ON && due > now && due < last + PERIOD_NS ? due : last + PERIOD_NS;
+      nanosleep(&(struct timespec){0, (long)(until - now)}, NULL);
+      now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (!was_late && overdue(now)) break;
+    }
     pthread_mutex_lock(&g_lock);
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), wall = now - last;
     last = now;
@@ -161,6 +179,7 @@ static void placement_init(void) {
   const char *late = getenv("PS4_EFFICIENCY_LATE");
   if (late && !strcmp(late, "alt")) g_late_rule = LATE_ALT;
   else if (late && !strcmp(late, "1") && notify_register_check("com.apple.system.thermalpressurelevel", &g_heat_token) == NOTIFY_STATUS_OK) g_late_rule = LATE_ON;
+  ps4_core_placement_flip();
   pthread_t t;
   g_ready = pthread_key_create(&g_key, placement_leave) == 0 && pthread_key_create(&g_exact_timer_key, exact_timer_close) == 0 && pthread_create(&t, NULL, placement_main, NULL) == 0;
   if (g_ready) pthread_detach(t);

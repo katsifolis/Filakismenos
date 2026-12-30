@@ -3,6 +3,7 @@
 #include "ps4_core_placement.h"
 
 #include <errno.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
@@ -62,6 +63,59 @@ static void *interrupted_sleep(void *name) {
   return NULL;
 }
 
+#define WORKERS 7
+static pthread_t g_workers[WORKERS];
+static _Atomic int g_started;
+
+static void *light_work(void *name) {
+  CHECK(ps4_core_placement_enter(name));
+  g_started++;
+  for (;;) ps4_guest_nanosleep(&(struct timespec){0, 5000000}, NULL);
+}
+
+// The workers above the priority of BACKGROUND.
+static int raised(void) {
+  int count = 0;
+  for (int i = 0; i < WORKERS; i++) {
+    thread_extended_info_data_t info;
+    mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+    CHECK(thread_info(pthread_mach_thread_np(g_workers[i]), THREAD_EXTENDED_INFO, (thread_info_t)&info, &n) == KERN_SUCCESS);
+    count += info.pth_priority > 20; // 4 in this class, 31 at DEFAULT
+  }
+  return count;
+}
+
+// A flip, then 33 ms. False if the test machine was too busy to be on time.
+static bool frame_on_time(void) {
+  const uint64_t start = now_ns();
+  ps4_core_placement_flip();
+  while (now_ns() < start + 33000000) usleep(500);
+  return now_ns() < start + 37000000;
+}
+
+// PS4_EFFICIENCY_LATE=1: the workers go up when no flip came for 40 ms, stay up for a second and come
+// down again; flips on time leave them down.
+static void overdue(void) {
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  for (int i = 0; i < WORKERS; i++) CHECK(pthread_create(&g_workers[i], NULL, light_work, "workerThread") == 0);
+  while (g_started < WORKERS) usleep(1000);
+  for (int round = 0; round < 3; round++) {
+    for (int on_time = 0, frames = 0; on_time < 75; frames++) {
+      CHECK(frames < 1000);
+      on_time = frame_on_time() ? on_time + 1 : 0;
+      if (round && frames == 14 && on_time == 15) CHECK(raised() == WORKERS); // half a second after the gap
+      if (on_time > 45) CHECK(raised() == 0);                                 // from one and a half seconds on
+    }
+    const uint64_t last = now_ns();
+    ps4_core_placement_flip();
+    while (raised() < WORKERS) {
+      CHECK(now_ns() < last + 1000000000);
+      usleep(500);
+    }
+    CHECK(now_ns() >= last + 40000000);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) return 2;
   const char *c = argv[1];
@@ -88,6 +142,10 @@ int main(int argc, char **argv) {
   } else if (!strcmp(c, "reuse")) { // more threads over time than slots
     setenv("PS4_EFFICIENCY_THREADS", "workerThread", 1);
     for (int i = 0; i < 100; i++) run(selected, "workerThread0");
+  } else if (!strcmp(c, "overdue")) {
+    setenv("PS4_EFFICIENCY_THREADS", "workerThread", 1);
+    setenv("PS4_EFFICIENCY_LATE", "1", 1);
+    overdue();
   } else {
     return 2;
   }

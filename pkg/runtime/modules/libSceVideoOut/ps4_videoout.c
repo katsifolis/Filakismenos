@@ -512,6 +512,7 @@ static void fps_cap_init(void) {
 static void fps_cap_wait(int32_t handle) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, fps_cap_init);
+    ps4_core_placement_flip();
     if (!g_fps_cap) {
         ps4_core_placement_late_frame();
         return;

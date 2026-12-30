@@ -16,6 +16,8 @@
 // core although performance cores are free, and were measured to wake up to 5 ms late (p90) against 0.05 ms at
 // DEFAULT. Only when hot: in the game the performance cores were then held at 1.5 GHz and took about twice the
 // energy of the efficiency cores for the same work; at full clock it is about four times.
+// At any temperature it raises all of them while a frame is overdue (no flip for 40 ms: loading, an autosave, a new
+// area), until they have been calm for a second. The rule above acts only once the late frame is there.
 // PS4_EFFICIENCY_LATE=alt, for measurements: raised in every odd block of five seconds of uptime.
 //
 // BACKGROUND also lets ordinary timers fire late. Guest sleeps stay exact (ps4_guest_nanosleep);
@@ -29,6 +31,9 @@
 
 // Applies the selection to the calling thread, called once at its start. True if it was selected.
 bool ps4_core_placement_enter(const char *name);
+
+// The title submitted a frame. Any thread.
+void ps4_core_placement_flip(void);
 
 // The title submitted a frame later than its frame rate cap allows. Any thread.
 void ps4_core_placement_late_frame(void);
