@@ -14,6 +14,7 @@
 #include "ps4_pad.h"
 #include "ps4_pad_map.h"
 #include "ps4_pad_motion.h"
+#include "ps4_title_label.h"
 
 #define MAX_PAD_HANDLES 4
 #define ORBIS_PAD_PORT_TYPE_SPECIAL 2
@@ -1048,11 +1049,12 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
   data->rightStick.y = ry;
   data->analogButtons.l2 = l2;
   data->analogButtons.r2 = r2;
+  ps4_graphics_panel_pad(data);
   data->connected = 1;
   data->count = 1;
   data->timestamp = get_time_micros();
   touch_in.key_right = g_key_touch_right;
-  touch_in.clicked = (buttons & ORBIS_PAD_BUTTON_TOUCH_PAD) != 0;
+  touch_in.clicked = (data->buttons & ORBIS_PAD_BUTTON_TOUCH_PAD) != 0;
   ps4_pad_touch_update(&g_touch, &touch_in, data->timestamp, &data->touch);
 
   pthread_mutex_unlock(&g_pad_mutex);

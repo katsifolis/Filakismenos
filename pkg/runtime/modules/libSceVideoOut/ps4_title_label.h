@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+// The controller as the game is about to read it, under the lock of the pad: the panel "Graphics" takes its presses.
+struct OrbisPadData;
+void ps4_graphics_panel_pad(struct OrbisPadData *pad);
+
 // The game's memory, once it has opened the screen.
 void ps4_title_label_set_guest(const uint8_t *mem_base, uint64_t mem_size);
 

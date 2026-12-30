@@ -147,6 +147,7 @@ int ps4_host_setting_pro_mode(void);
 // Presentation options: they change while the game runs, read them every frame.
 int ps4_host_setting_upscale(void);
 int ps4_host_setting_hud(void);
+void ps4_host_set_hud(int on);
 int ps4_host_setting_metal(void); // 0 = automatic, 3 = Metal 3, 4 = Metal 4
 int ps4_host_setting_vibration(void); // rumble; read on every pad read
 // The settings window as a sheet of the game window (NSWindow). Main thread only; closed runs on

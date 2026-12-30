@@ -389,6 +389,15 @@ int ps4_host_setting_hud(void) {
     return !g_locked.hud && atomic_load(&g_hud);
 }
 
+// The same switch from the menu of a game, kept for the next start.
+void ps4_host_set_hud(int on) {
+    ps4_host_settings_init();
+    if (g_locked.hud) return;
+    atomic_store(&g_hud, on != 0);
+    g_stored.hud = on != 0;
+    save_settings(&g_stored);
+}
+
 int ps4_host_setting_vibration(void) {
     ps4_host_settings_init();
     return atomic_load(&g_vibration);
