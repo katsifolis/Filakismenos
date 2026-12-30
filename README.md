@@ -19,7 +19,7 @@ A fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp) for one game. It
 
 ## State
 
-It starts, saves, loads and plays with a DualShock 4 at the original resolution, without upscaling or skipped effects. It has not been played from start to end yet. On an M4 MacBook Air (16 GB) it runs at about 30 FPS outdoors; a hot Mac can fall below that. New places stutter once while their shaders are compiled.
+It starts, saves, loads and plays with a DualShock 4 at the original resolution, without upscaling or skipped effects. It has not been played from start to end yet. On an M4 MacBook Air (16 GB) it runs at about 30 FPS outdoors; a hot Mac can fall below that. New places stutter once while their shaders are compiled. Press △ in the title or pause menu to switch single effects off.
 
 ## Install
 

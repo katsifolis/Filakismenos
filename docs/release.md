@@ -1,4 +1,4 @@
-# Filakismenos 0.1.2
+# Filakismenos 0.1.3
 
 Plays your own copy of *The Last Guardian* (PlayStation 4, CUSA03627, version 01.00) as a native app on Apple Silicon Macs: 1920×1080, Metal 4, capped at the game's 30 FPS.
 
@@ -9,17 +9,25 @@ Plays your own copy of *The Last Guardian* (PlayStation 4, CUSA03627, version 01
 
 We do not help with getting either.
 
-## New in 0.1.2
+## New in 0.1.3
 
-- Drop the folder of your game on the window and click one button, **Set Up and Play**. The game starts when it is built; from then on the button says **Play**.
-- No Homebrew and no packages any more. What the build needs is in the app, except Apple's command line tools: if they are missing, the app starts their installation.
-- Far shorter freezes after loading a save.
-- No more flicker the first time you see a place: before, objects and light were left out for some frames until their shader was compiled. Now the game waits for it, so it can stutter a little longer there.
-- If a part of the build does not work, it stops and says so. Before, it could end with a slower game.
-- The app refuses an incomplete dump and says which file is missing or cut off.
-- **Cancel** stops a search or a build. **Build Again** builds the game anew, for example after you replaced `libSceNgs2.sprx`.
+**Graphics settings inside the game.** Open the title or pause menu and press △: a small panel lets you switch five things on or off with the controller.
 
-To update, replace the app and click **Set Up and Play**. macOS may ask you to allow the new version as well (steps 2 and 3 below). Saves stay. The shaders are compiled again, so every place stutters once more the first time.
+- **Show FPS**
+- **Bloom**: the glow around bright areas
+- **Depth of Field**: the soft background
+- **Ambient Occlusion**: soft shading in corners
+- **Volumetric Light**: visible light in the air
+
+Everything is on by default, so the game looks like the original until you change something. Your choice is remembered. The same switches are in the **Graphics** menu at the top of the screen. If the game falls below 30 FPS on a hot Mac, switching off Ambient Occlusion and Depth of Field saves the most.
+
+**Under the hood**
+
+- The game's own code now needs fewer processor instructions.
+- Threads of the game that share data on the stack now see it in the same order as on the console. That could have caused rare errors.
+- The image effects start earlier in each frame, so the graphics chip waits less when the Mac is hot. The picture is the same. The gain in speed from these changes is small.
+
+To update, replace the app and click **Set Up and Play**: the game is built again. macOS may ask you to allow the new version as well (steps 2 and 3 below). Saves stay, and so do the compiled shaders if you come from 0.1.2.
 
 ## Requirements
 
@@ -29,9 +37,9 @@ To update, replace the app and click **Set Up and Play**. macOS may ask you to a
 
 ## Install
 
-1. Open `Filakismenos-0.1.2.dmg` and drag Filakismenos to Applications.
+1. Open `Filakismenos-0.1.3.dmg` and drag Filakismenos to Applications.
 2. Open it once. macOS refuses, because the app is not notarized by Apple: that needs a paid developer account, which this project does not have. Click **Done**.
-3. Open **System Settings, Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the message about Filakismenos. Confirm with your password. macOS shows this button for about an hour after step 2. These steps follow the description by Apple and were not tried on many Macs. Apple describes them [here](https://support.apple.com/guide/mac-help/mh40616/mac). Do this only if the file comes from this project's releases page and its SHA-256 is the one given there: `shasum -a 256 Filakismenos-0.1.2.dmg`
+3. Open **System Settings, Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the message about Filakismenos. Confirm with your password. macOS shows this button for about an hour after step 2. These steps follow the description by Apple and were not tried on many Macs. Apple describes them [here](https://support.apple.com/guide/mac-help/mh40616/mac). Do this only if the file comes from this project's releases page and its SHA-256 is the one given there: `shasum -a 256 Filakismenos-0.1.3.dmg`
 4. If the command line tools are missing, click **Install…** and follow Apple's window. The app goes on by itself when they are there.
 5. Drop the folder of your game on the window, or a folder or disk that has it inside. The app also finds `libSceNgs2.sprx` there; you can drop it separately as well.
 6. Click **Set Up and Play**. The app builds the game, which took 3 minutes on a MacBook Air M4 with 4 compilers at a time and about 0.8 GB of memory for the largest step, and then starts it. The first time, a window asks for the language and other settings. Play with a DualShock 4 or another controller that macOS supports.
@@ -50,6 +58,6 @@ The finished game, saves, shader cache and logs are in `~/Library/Application Su
 
 ## Source and licence
 
-Filakismenos is free software, GPL-2.0-or-later, without any warranty. The exact source of this version is the tag [`v0.1.2`](https://github.com/katsifolis/Filakismenos/tree/v0.1.2) of this repository with its submodules; the commit is in `SOURCE.txt` in the app's Resources folder. `scripts/make-dmg.sh` builds the disk image. It is a fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp). All other parts and their licences are in [THIRD-PARTY.md](../THIRD-PARTY.md), the licence texts are in the app.
+Filakismenos is free software, GPL-2.0-or-later, without any warranty. The exact source of this version is the tag [`v0.1.3`](https://github.com/katsifolis/Filakismenos/tree/v0.1.3) of this repository with its submodules; the commit is in `SOURCE.txt` in the app's Resources folder. `scripts/make-dmg.sh` builds the disk image. It is a fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp). All other parts and their licences are in [THIRD-PARTY.md](../THIRD-PARTY.md), the licence texts are in the app.
 
 Filakismenos is not affiliated with, endorsed by or supported by Sony Interactive Entertainment. "PlayStation", "PS4" and "The Last Guardian" are trademarks of their owners and are used only to say what the software works with.
