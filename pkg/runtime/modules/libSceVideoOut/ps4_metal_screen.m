@@ -17,6 +17,7 @@
 #include "ps4_present_stats.h"
 #include "ps4_screenshot_cadence.h"
 #include "ps4_sfo.h"
+#include "ps4_title_label.h"
 #include "ps4_title_stats.h"
 #include "ps4_vblank_clock.h"
 #include "ps4_window_place.h"
@@ -2115,6 +2116,7 @@ static void metal_screen_pump_events_main(void) {
             [NSApp sendEvent:event];
         }
         [NSApp updateWindows];
+        if (g_metalLayer) ps4_title_label_update(g_metalLayer);
 
         // Keys released while another window or app has the focus never reach the game window,
         // so the pad lets go of every key when the game window loses the focus.

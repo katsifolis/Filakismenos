@@ -1,4 +1,4 @@
-# Filakismenos 0.1
+# Filakismenos 0.1.1
 
 Plays your own copy of *The Last Guardian* (PlayStation 4, CUSA03627, version 01.00) as a native app on Apple Silicon Macs: 1920×1080, Metal 4, capped at the game's 30 FPS.
 
@@ -9,6 +9,15 @@ Plays your own copy of *The Last Guardian* (PlayStation 4, CUSA03627, version 01
 
 We do not help with getting either.
 
+## New in 0.1.1
+
+- The title screen shows "Filakismenos" and the version in the lower right corner. It is gone when the game loads.
+- The window is called "The Last Guardian".
+- For testers: when the app is started with `MTL_HUD_ENABLED=1`, the keys of Apple's Metal performance display work: Shift+F9 hides and shows it, Shift+F12 opens its settings.
+- A shorter README.
+
+To update, replace the app and click **Build Again**. Saves and the shader cache stay.
+
 ## Requirements
 
 - A Mac with Apple Silicon and Metal 4, macOS 26 or later. Tested only on a MacBook Air M4 with 16 GB and macOS 27.
@@ -18,9 +27,9 @@ We do not help with getting either.
 
 ## Install
 
-1. Open `Filakismenos-0.1.dmg` and drag Filakismenos to Applications.
+1. Open `Filakismenos-0.1.1.dmg` and drag Filakismenos to Applications.
 2. Open it once. macOS refuses, because the app is not notarized by Apple: that needs a paid developer account, which this project does not have. Click **Done**.
-3. Open **System Settings, Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the message about Filakismenos. Confirm with your password. macOS shows this button for about an hour after step 2. These steps follow the description by Apple and were not tried on many Macs. Apple describes them [here](https://support.apple.com/guide/mac-help/mh40616/mac). Do this only if the file comes from this project's releases page and its SHA-256 is the one given there: `shasum -a 256 Filakismenos-0.1.dmg`
+3. Open **System Settings, Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the message about Filakismenos. Confirm with your password. macOS shows this button for about an hour after step 2. These steps follow the description by Apple and were not tried on many Macs. Apple describes them [here](https://support.apple.com/guide/mac-help/mh40616/mac). Do this only if the file comes from this project's releases page and its SHA-256 is the one given there: `shasum -a 256 Filakismenos-0.1.1.dmg`
 4. The app shows what is missing on your Mac, with the command for it.
 5. Choose the folder of your game, and the sound library if you have it. Click **Build**. It took 3 minutes on a MacBook Air M4 with 4 compilers at a time, and about 0.8 GB of memory for the largest step.
 6. Click **Play**. The first time, a window asks for the language and other settings. Play with a DualShock 4 or another controller that macOS supports.
@@ -39,6 +48,6 @@ The finished game, saves, shader cache and logs are in `~/Library/Application Su
 
 ## Source and licence
 
-Filakismenos is free software, GPL-2.0-or-later, without any warranty. The exact source of this version is the tag [`v0.1`](https://github.com/katsifolis/Filakismenos/tree/v0.1) of this repository with its submodules; the commit is in `SOURCE.txt` in the app's Resources folder. `scripts/make-dmg.sh` builds the disk image. It is a fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp). All other parts and their licences are in [THIRD-PARTY.md](../THIRD-PARTY.md), the licence texts are in the app.
+Filakismenos is free software, GPL-2.0-or-later, without any warranty. The exact source of this version is the tag [`v0.1.1`](https://github.com/katsifolis/Filakismenos/tree/v0.1.1) of this repository with its submodules; the commit is in `SOURCE.txt` in the app's Resources folder. `scripts/make-dmg.sh` builds the disk image. It is a fork of [PS4Recomp](https://github.com/wie-project/PS4Recomp). All other parts and their licences are in [THIRD-PARTY.md](../THIRD-PARTY.md), the licence texts are in the app.
 
 Filakismenos is not affiliated with, endorsed by or supported by Sony Interactive Entertainment. "PlayStation", "PS4" and "The Last Guardian" are trademarks of their owners and are used only to say what the software works with.

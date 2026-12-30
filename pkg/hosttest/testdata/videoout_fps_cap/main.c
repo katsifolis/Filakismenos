@@ -28,6 +28,7 @@ int ps4_gnm_read_display_cpu(GuestContext *ctx, uint64_t addr, uint32_t width, u
 int ps4_metal_screen_init(int width, int height, const char *title) { return 0; }
 int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, int height) { return 0; }
 void ps4_gnm_metal_flip_label_released(void) {}
+void ps4_title_label_set_guest(const uint8_t *mem_base, uint64_t mem_size) {}
 void ps4_metal_screen_set_gamma(float gamma) {}
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode) {}
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate) {}

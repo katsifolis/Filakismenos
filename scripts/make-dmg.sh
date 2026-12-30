@@ -8,6 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$PWD"
 VERSION="$(plutil -extract CFBundleShortVersionString raw app/Info.plist)"
+grep -q "FILAKISMENOS_VERSION \"$VERSION\"" pkg/runtime/modules/libSceVideoOut/ps4_title_label.h || { echo "The title screen shows another version than app/Info.plist." >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || echo "Warning: there are uncommitted changes, the published source would differ." >&2
 
 WORK="$(mktemp -d)"

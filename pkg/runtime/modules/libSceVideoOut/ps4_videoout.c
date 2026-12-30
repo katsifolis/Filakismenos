@@ -1,5 +1,6 @@
 #include "ps4_videoout.h"
 #include "ps4_metal_screen.h"
+#include "ps4_title_label.h"
 #include "ps4_vblank_clock.h"
 #include "ps4_kernel_sys.h"
 #include "ps4_core_placement.h"
@@ -658,6 +659,7 @@ void shim_sceVideoOutOpen(GuestContext *ctx) {
     const void *param = paramGuest ? (const void *)(ctx->mem_base + paramGuest) : NULL;
 
     int32_t h = sceVideoOutOpen(userId, busType, index, param);
+    if (h > 0) ps4_title_label_set_guest(ctx->mem_base, ctx->mem_size);
     ctx->rax = (uint64_t)(int64_t)h;
     SHIM_RETURN();
 }
