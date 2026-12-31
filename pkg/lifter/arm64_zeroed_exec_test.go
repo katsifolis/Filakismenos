@@ -47,6 +47,12 @@ func TestExecZeroedUpperHalfAsScratch(t *testing.T) {
 		{"vhaddps xmm1, xmm2, xmm3", "c5eb7ccb"},
 		{"vpblendvb xmm1, xmm2, xmm3, xmm4", "c4e3694ccb40"},
 		{"vshufps xmm1, xmm2, [rsi], 0x4e", "c5e8c60e4e"},
+		{"vinsertps xmm0, xmm1, xmm2, 0x10", "c4e37121c210"},
+		{"vinsertps xmm1, xmm1, xmm1, 0x9c", "c4e37121c99c"},
+		// the cleared upper half is a source as well: no scratch register there
+		{"vcvttpd2dq xmm1, ymm1", "c5fde6c9"},
+		{"vcvtpd2ps xmm1, ymm1", "c5fd5ac9"},
+		{"vextractf128 xmm1, ymm1, 1", "c4e37d19c901"},
 		// MOVD and MOVQ clear the rest of the register
 		{"vmovd xmm1, edx", "c5f96eca"},
 		{"vmovq xmm1, rdx", "c4e1f96eca"},

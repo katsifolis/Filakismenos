@@ -276,7 +276,7 @@ func TestArm64LifterBasic(t *testing.T) {
 			name:     "vinsertps xmm0, xmm1, xmm2, 0x10",
 			bytes:    []byte{0xc4, 0xe3, 0x71, 0x21, 0xc2, 0x10},
 			pc:       0x1000,
-			expected: []string{"mov v31.s[0], v2.s[0]", "mov v0.s[1], v31.s[0]", "movi v16.16b, #0"},
+			expected: []string{"mov v16.s[0], v2.s[0]", "mov v0.s[1], v16.s[0]", "movi v16.16b, #0"},
 		},
 		{
 			name:     "vperm2f128 ymm0, ymm1, ymm2, 0x20",
