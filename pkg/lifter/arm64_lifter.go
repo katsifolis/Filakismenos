@@ -2,6 +2,7 @@ package lifter
 
 import (
 	"fmt"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -1014,6 +1015,40 @@ func vecArg0IsSource(op x86asm.Op) bool {
 	return false
 }
 
+// zeroedLast returns the upper half a lowering only clears, as the last thing it does with vector
+// registers (VEX.128 zeroes that of its destination), as a bit set of v16-v31. Until then its old
+// value is dead, so it can hold a scratch value, which saves a spill to the host stack.
+func zeroedLast(body []string) uint32 {
+	var set uint32
+	for i := len(body) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(body[i])
+		if j := strings.Index(t, "//"); j >= 0 {
+			t = strings.TrimSpace(t[:j])
+		}
+		if t == "" || t[0] == '.' {
+			continue
+		}
+		var upper uint32
+		scanUpperTokens(t, func(_, _, n int, _ byte) { upper |= 1 << uint(n) })
+		if set != 0 {
+			if upper&set != 0 {
+				return 0 // used before
+			}
+			continue
+		}
+		other := false
+		scanVecRegs(t, func(_, _, n int) { other = true })
+		if upper == 0 && !other {
+			continue // no vector register
+		}
+		if other || bits.OnesCount32(upper) != 1 || t != fmt.Sprintf("movi vU%d.16b, #0", bits.TrailingZeros32(upper)) {
+			return 0
+		}
+		set = upper
+	}
+	return set
+}
+
 // fixUpperHalves post-processes the lowering of one instruction (lines[start:]):
 //  1. A scratch register in v16-v31 that is also an operand's upper half (a "vU<n>"
 //     placeholder from getVectorDesc) is renamed to a free one, then the placeholders become
@@ -1071,12 +1106,16 @@ func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool, dea
 	reserved := opnd | legit
 	rename := map[int]int{}
 	free := ^(reserved | scratch) & 0xffff0000
+	zeroed := zeroedLast(body) & legit
 	for n := 16; n < 32; n++ {
 		bit := uint32(1) << uint(n)
 		if scratch&bit == 0 || reserved&bit == 0 && dead&bit != 0 {
 			continue
 		}
 		to := free & dead
+		if to == 0 && (ymmFn || reserved&bit != 0) {
+			to, zeroed = zeroed, 0
+		}
 		if to == 0 && reserved&bit != 0 {
 			to = free
 		}

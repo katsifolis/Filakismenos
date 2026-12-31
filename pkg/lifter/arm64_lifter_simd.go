@@ -144,14 +144,14 @@ func (l *Arm64Lifter) liftMovdMovq(inst disasm.Instruction, nextPC uint64, lines
 		}
 	}
 
+	// Each load or FMOV of an S or D register clears the rest of the 128 bits, as MOVD and MOVQ do.
 	if dstReg, okDst := dst.(x86asm.Reg); okDst {
 		// Case 2: XMM <- XMM (MOVQ / VMOVQ)
 		if is64 {
-			if _, _, _, dLowV, dHighV, _, dLowD, okD := getVectorDesc(dstReg); okD {
+			if _, _, _, _, dHighV, _, dLowD, okD := getVectorDesc(dstReg); okD {
 				if srcReg, okSrc := src.(x86asm.Reg); okSrc {
 					if _, _, _, _, _, _, sLowD, okS := getVectorDesc(srcReg); okS {
 						lines = append(lines, fmt.Sprintf("    fmov %s, %s", dLowD, sLowD))
-						lines = append(lines, fmt.Sprintf("    mov %s.d[1], xzr", dLowV))
 						if isAvx {
 							lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
 						}
@@ -167,11 +167,8 @@ func (l *Arm64Lifter) liftMovdMovq(inst disasm.Instruction, nextPC uint64, lines
 				if descSrc, okDesc := arm64RegMap[srcReg]; okDesc {
 					if is64 {
 						lines = append(lines, fmt.Sprintf("    fmov %s, %s", dLowD, descSrc.X))
-						lines = append(lines, fmt.Sprintf("    mov %s.d[1], xzr", dLowV))
 					} else {
 						lines = append(lines, fmt.Sprintf("    fmov s%s, %s", dLowV[1:], descSrc.W))
-						lines = append(lines, fmt.Sprintf("    mov %s.s[1], wzr", dLowV))
-						lines = append(lines, fmt.Sprintf("    mov %s.d[1], xzr", dLowV))
 					}
 					if isAvx {
 						lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
@@ -183,11 +180,8 @@ func (l *Arm64Lifter) liftMovdMovq(inst disasm.Instruction, nextPC uint64, lines
 				lines = append(lines, computeEffAddr(mem, nextPC, "x16")...)
 				if is64 {
 					lines = append(lines, fmt.Sprintf("    ldr %s, [x28, x16]", dLowD))
-					lines = append(lines, fmt.Sprintf("    mov %s.d[1], xzr", dLowV))
 				} else {
 					lines = append(lines, fmt.Sprintf("    ldr s%s, [x28, x16]", dLowV[1:]))
-					lines = append(lines, fmt.Sprintf("    mov %s.s[1], wzr", dLowV))
-					lines = append(lines, fmt.Sprintf("    mov %s.d[1], xzr", dLowV))
 				}
 				if isAvx {
 					lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
