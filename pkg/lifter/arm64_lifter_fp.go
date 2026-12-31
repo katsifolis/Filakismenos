@@ -48,9 +48,13 @@ func (l *Arm64Lifter) liftFpAlu(inst disasm.Instruction, nextPC uint64, armOp st
 // fpCompareFlags converts the NZCV of an ARM FCMP (lt 1000, eq 0110, gt 0010, unordered 0011)
 // into the lifter's x86 model of (U)COMIS/FCOMI flags: Z = ZF, C = !CF (carrySub), V = PF, N = 0
 // (lt 0000, eq 0110, gt 0010, unordered 0101). AXFLAG gives Z = ZF and C = !CF and clears N and
-// V; V is then set from the unordered result captured before.
-func (l *Arm64Lifter) fpCompareFlags() []string {
+// V; V is then set from the unordered result captured before, unless nothing reads it (vDead:
+// x86 PF and OF, disasm.Instruction.OverflowDead).
+func (l *Arm64Lifter) fpCompareFlags(vDead bool) []string {
 	l.cpol = carrySub
+	if vDead {
+		return []string{"    axflag"}
+	}
 	return []string{"    cset w2, vs", "    axflag", "    rmif x2, #0, #1"}
 }
 
@@ -78,7 +82,7 @@ func (l *Arm64Lifter) liftFpCmp(inst disasm.Instruction, nextPC uint64, isDouble
 				srcElem = srcLowD
 			}
 			lines = append(lines, fmt.Sprintf("    fcmp %s, %s", dstElem, srcElem))
-			lines = append(lines, l.fpCompareFlags()...)
+			lines = append(lines, l.fpCompareFlags(inst.OverflowDead)...)
 			return lines, nil
 		}
 	} else if mem, okMem := src.(x86asm.Mem); okMem {
@@ -90,7 +94,7 @@ func (l *Arm64Lifter) liftFpCmp(inst disasm.Instruction, nextPC uint64, isDouble
 			lines = append(lines, "    ldr s16, [x28, x16]")
 			lines = append(lines, fmt.Sprintf("    fcmp %s, s16", dstElem))
 		}
-		lines = append(lines, l.fpCompareFlags()...)
+		lines = append(lines, l.fpCompareFlags(inst.OverflowDead)...)
 		return lines, nil
 	}
 

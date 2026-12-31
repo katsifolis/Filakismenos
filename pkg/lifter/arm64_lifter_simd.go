@@ -3030,6 +3030,19 @@ func (l *Arm64Lifter) liftPmovmskb(inst disasm.Instruction, nextPC uint64, lines
 	return lines, nil
 }
 
+// signBit lowers a MOVMSKPS/PD of which only bit 0 is used: the sign of lane 0 as 0 or 1.
+func signBit(inst disasm.Instruction, dst, src x86asm.Reg) ([]string, bool) {
+	_, _, _, _, _, s, d, okS := getVectorDesc(src)
+	desc, okD := arm64RegMap[dst]
+	if !inst.SignBitOnly || !okS || !okD || desc.Size < 4 {
+		return nil, false
+	}
+	if inst.Inst.Op == x86asm.MOVMSKPD || inst.Inst.Op == x86asm.VMOVMSKPD {
+		return []string{fmt.Sprintf("    fmov %s, %s", desc.X, d), fmt.Sprintf("    lsr %s, %s, #63", desc.X, desc.X)}, true
+	}
+	return []string{fmt.Sprintf("    fmov %s, %s", desc.W, s), fmt.Sprintf("    lsr %s, %s, #31", desc.W, desc.W)}, true
+}
+
 // liftMovmskps handles MOVMSKPS and VMOVMSKPS dst_r32, src_xmm/ymm.
 func (l *Arm64Lifter) liftMovmskps(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
 	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
@@ -3039,6 +3052,9 @@ func (l *Arm64Lifter) liftMovmskps(inst disasm.Instruction, nextPC uint64, lines
 		return lines, nil
 	}
 
+	if done, ok := signBit(inst, dstReg, srcReg); ok {
+		return append(lines, done...), nil
+	}
 	isYmm, _, _, sLowV, sHighV, _, _, okS := getVectorDesc(srcReg)
 	if !okS {
 		lines = append(lines, l.emitUnsupported(inst, "movmskps invalid src reg")...)
@@ -3079,6 +3095,9 @@ func (l *Arm64Lifter) liftMovmskpd(inst disasm.Instruction, nextPC uint64, lines
 		return lines, nil
 	}
 
+	if done, ok := signBit(inst, dstReg, srcReg); ok {
+		return append(lines, done...), nil
+	}
 	isYmm, _, _, sLowV, sHighV, _, _, okS := getVectorDesc(srcReg)
 	if !okS {
 		lines = append(lines, l.emitUnsupported(inst, "movmskpd invalid src reg")...)

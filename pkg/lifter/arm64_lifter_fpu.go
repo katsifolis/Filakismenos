@@ -412,7 +412,7 @@ func (l *Arm64Lifter) liftFpu(inst disasm.Instruction, nextPC uint64, lines []st
 		// GT -> C=1, Z=0
 		// Unordered -> V=1, C=1, Z=0
 		lines = append(lines, "    fcmp d28, d29")
-		lines = append(lines, l.fpCompareFlags()...)
+		lines = append(lines, l.fpCompareFlags(false)...)
 		if op == x86asm.FUCOMIP {
 			lines = append(lines, emitFpuDiscard()...)
 		}
