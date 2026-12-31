@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 // The version on the title screen; scripts/make-dmg.sh checks that it is the version of the app.
-#define FILAKISMENOS_VERSION "0.1.3"
+#define FILAKISMENOS_VERSION "0.1.4"
 
 #ifdef __cplusplus
 extern "C" {
