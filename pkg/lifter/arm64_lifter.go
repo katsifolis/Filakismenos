@@ -1369,8 +1369,7 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 		}
 		// emitLocalJumpTable dispatches an indirect jump to a block of the function. The table
 		// targets start in the block-boundary carry sense, and the flags (which may be live into
-		// them) survive the dispatch: the range check saves and restores NZCV, the block compare
-		// chain uses EOR/CBNZ/B.
+		// them) survive the dispatch (dispatchLocal).
 		emitLocalJumpTable := func(targetReg string) {
 			if fn == nil || fn.EndAddr <= fn.EntryAddr {
 				return
@@ -1419,26 +1418,7 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
 			if len(targets) == 0 {
 				return
 			}
-			outside := fmt.Sprintf("L_fn_0x%x_outside_0x%x", fn.EntryAddr, inst.Address)
-			skipLocal := fmt.Sprintf("L_fn_0x%x_not_local_0x%x", fn.EntryAddr, inst.Address)
-			lines = append(lines, "    mrs x17, nzcv")
-			lines = append(lines, loadImm64("x16", fn.EntryAddr)...)
-			lines = append(lines, fmt.Sprintf("    cmp %s, x16", targetReg))
-			lines = append(lines, fmt.Sprintf("    b.lo %s", outside))
-			lines = append(lines, loadImm64("x16", fn.EndAddr)...)
-			lines = append(lines, fmt.Sprintf("    cmp %s, x16", targetReg))
-			lines = append(lines, fmt.Sprintf("    b.hs %s", outside))
-			lines = append(lines, "    msr nzcv, x17")
-
-			for _, blockAddr := range targets {
-				lines = append(lines, loadImm64("x16", blockAddr)...)
-				lines = append(lines, fmt.Sprintf("    eor x16, x16, %s", targetReg))
-				lines = append(lines, fmt.Sprintf("    cbz x16, L_fn_0x%x_loc_0x%x", fn.EntryAddr, blockAddr))
-			}
-			lines = append(lines, fmt.Sprintf("    b %s", skipLocal))
-			lines = append(lines, fmt.Sprintf("%s:", outside))
-			lines = append(lines, "    msr nzcv, x17")
-			lines = append(lines, fmt.Sprintf("%s:", skipLocal))
+			lines = append(lines, dispatchLocal(fn, inst.Address, targetReg, targets)...)
 		}
 
 		if reg, ok := args[0].(x86asm.Reg); ok {

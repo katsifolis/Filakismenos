@@ -2095,6 +2095,14 @@ __attribute__((weak)) void ps4_gnm_capture_save_for_quit(double timeout_s) { (vo
 __attribute__((weak)) bool ps4_savedata_writing(void) { return false; }
 __attribute__((weak)) double ps4_savedata_write_age(void) { return -1.0; }
 
+// ---- Counter frequency --------------------------------------------------------------------
+// CNTFRQ_EL0, read once before any guest code runs, for the RDTSC lowering (liftRdtsc).
+uint64_t recomp_cntfrq;
+
+__attribute__((constructor)) static void recomp_cntfrq_init(void) {
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(recomp_cntfrq));
+}
+
 // ---- Guest spin-wait throttle -------------------------------------------------------------
 // x86 PAUSE carries no architectural effect: the guest thread is telling the CPU that it is
 // waiting for another thread to publish work. Spinning on the host keeps a core busy for nothing,

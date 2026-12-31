@@ -1809,12 +1809,14 @@ const guestTscFreq = 2130000000
 // liftRdtsc handles RDTSC (Read Time-Stamp Counter): the host counter scaled to guestTscFreq,
 // floor(cntvct * F / cntfrq) as recomp_rdtsc computes it, without a 128-bit product:
 // q*F + (r*F)/cntfrq with q, r = cntvct divmod cntfrq (r*F < cntfrq*F fits in 64 bits).
-// cntfrq_el0 is never 0 on Apple silicon (24 MHz, set by the firmware), so the divisions are
-// safe.
+// cntfrq comes from memory: the runtime reads CNTFRQ_EL0 once at start (it never changes while
+// the Mac runs and is never 0 on Apple silicon, so the divisions are safe), because reading the
+// register each time costs more than the rest of the sequence (docs/rdtsc-lowering.md).
 // Flags are not touched. Scratch: x0-x2, x16, x17.
 func (l *Arm64Lifter) liftRdtsc(lines []string) []string {
 	lines = append(lines, "    mrs x16, cntvct_el0")
-	lines = append(lines, "    mrs x17, cntfrq_el0")
+	lines = append(lines, "    adrp x17, _recomp_cntfrq@PAGE")
+	lines = append(lines, "    ldr x17, [x17, _recomp_cntfrq@PAGEOFF]")
 	lines = append(lines, "    udiv x0, x16, x17")
 	lines = append(lines, "    msub x1, x0, x17, x16")
 	lines = append(lines, loadImm64("x2", guestTscFreq)...)

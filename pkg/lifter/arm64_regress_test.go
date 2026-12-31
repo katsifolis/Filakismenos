@@ -581,12 +581,9 @@ func TestRegressJumpDispatchKeepsFlags(t *testing.T) {
 		return out
 	}
 	lines := lift("4801d8", "ffe0") // add rax, rbx; jmp rax
-	requireInOrder(t, "add; jmp rax", lines, "adds x19, x19, x20", "cfinv", "mov x0, x19", "mrs x17, nzcv",
-		"cmp x0, x16", "b.lo L_fn_0x1000_outside_0x1003", "cmp x0, x16", "b.hs L_fn_0x1000_outside_0x1003",
-		"msr nzcv, x17", "eor x16, x16, x0", "cbz x16, L_fn_0x1000_loc_0x1000", "cbz x16, L_fn_0x1000_loc_0x1010",
-		"cbz x16, L_fn_0x1000_loc_0x1020", "b L_fn_0x1000_not_local_0x1003", "L_fn_0x1000_outside_0x1003:",
-		"msr nzcv, x17", "L_fn_0x1000_not_local_0x1003:", "b _recomp_indirect_jump")
-	forbid(t, "jmp rax", lines, "b.eq ...")
+	requireInOrder(t, "add; jmp rax", lines, "adds x19, x19, x20", "cfinv", "mov x0, x19", "eor x16, x16, x0", "cbz x16, L_fn_0x1000_loc_0x1000", "cbz x16, L_fn_0x1000_loc_0x1010",
+		"cbz x16, L_fn_0x1000_loc_0x1020", "b _recomp_indirect_jump")
+	forbid(t, "jmp rax", lines, "b.eq ...", "cmp ...", "msr nzcv...")
 	// jmp 0x6000 (not a known function): CF into the block-boundary sense first.
 	requireInOrder(t, "add; jmp 0x6000", lift("4801d8", "e9f84f0000"), "adds x19, x19, x20", "cfinv", "b _recomp_indirect_jump")
 }

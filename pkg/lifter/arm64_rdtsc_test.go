@@ -29,7 +29,7 @@ func TestRdtscMatchesRuntimeTsc(t *testing.T) {
 	}
 	l := liftBlock(t, "0f31")[0] // rdtsc
 	requireInOrder(t, "rdtsc", l,
-		"mrs x16, cntvct_el0", "mrs x17, cntfrq_el0",
+		"mrs x16, cntvct_el0", "adrp x17, _recomp_cntfrq@PAGE", "ldr x17, [x17, _recomp_cntfrq@PAGEOFF]",
 		"udiv x0, x16, x17", "msub x1, x0, x17, x16",
 		"movz x2, #0x3880, lsl #0", "movk x2, #0x7ef5, lsl #16",
 		"mul x0, x0, x2", "mul x1, x1, x2", "udiv x1, x1, x17", "add x16, x0, x1",
@@ -55,7 +55,9 @@ func TestRdtscMatchesRuntimeTsc(t *testing.T) {
 #include <stdio.h>
 #include "recomp_context.h"
 uint64_t lifted_rdtsc(void);
+uint64_t recomp_cntfrq;
 int main(void) {
+    __asm__("mrs %0, cntfrq_el0" : "=r"(recomp_cntfrq)); // recomp_cntfrq_init
     for (int i = 0; i < 100000; i++) {
         uint64_t a = recomp_rdtsc(), b = lifted_rdtsc(), c = recomp_rdtsc();
         if (b < a || b > c) {
@@ -103,7 +105,7 @@ func TestRdtscLiftedArithmetic(t *testing.T) {
 	asm.WriteString(".text\n.globl _rdtsc_probe\n.p2align 2\n_rdtsc_probe:\n")
 	asm.WriteString("    stp x19, x22, [sp, #-16]!\n    mov x16, x0\n    mov x17, x1\n")
 	for _, ln := range l {
-		if strings.HasPrefix(code(ln), "mrs ") {
+		if strings.HasPrefix(code(ln), "mrs ") || strings.Contains(ln, "_recomp_cntfrq@") {
 			continue
 		}
 		asm.WriteString(ln + "\n")
