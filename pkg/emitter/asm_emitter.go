@@ -473,7 +473,7 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 		w.WriteString(lifter.FunctionPrologue)
 		w.WriteByte('\n')
 
-		pending := 0 // lines written since the oldest slow path not yet emitted
+		pending := 0 // instructions written since the oldest slow path not yet emitted
 		for bi, blockAddr := range fn.BlockOrder {
 			block := fn.Blocks[blockAddr]
 			if block == nil {
@@ -512,17 +512,18 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 				}
 				l.FinishBlock(lowered)
 				for i := range lowered {
-					writeLines(w, lowered[i].Lines)
-					if l.HasSlowPaths() {
-						pending += len(lowered[i].Lines)
-					}
-					if pending > slowPathReach {
+					size := instructionWords(lowered[i].Lines)
+					if l.HasSlowPaths() && pending+size > slowPathReach {
 						islands++
 						skip := "L_slow_skip_" + strconv.Itoa(islands)
 						w.WriteString("    b " + skip + "\n")
 						writeLines(w, l.TakeSlowPaths())
 						w.WriteString(skip + ":\n")
 						pending = 0
+					}
+					writeLines(w, lowered[i].Lines)
+					if l.HasSlowPaths() {
+						pending += size
 					}
 				}
 			}
@@ -563,11 +564,23 @@ func (e *AsmEmitter) emitSingleAsmChunk(d *disasm.Disassembler, path string, chu
 	return writeFileIfChanged(path, buf.Bytes())
 }
 
-// slowPathReach is how many lines (at most an instruction each) may follow a branch to a slow
-// path before the slow paths are emitted: a TBNZ reaches 8191 instructions. The slow paths before
-// a branch's own count as well: at most 8 instructions for the 7 lines or more of an ordered access,
+// slowPathReach is how many instructions (instructionWords) may follow a branch to a slow path
+// before the slow paths are emitted: a TBNZ reaches 8191 instructions. The slow paths before a
+// branch's own count as well: at most 8 instructions for the 7 lines or more of an ordered access,
 // so less than 6900 instructions in all.
 const slowPathReach = 6000
+
+// instructionWords is the most words lines take: at most an instruction each, but two words for an
+// entry of a dispatch table.
+func instructionWords(lines []string) int {
+	n := len(lines)
+	for _, line := range lines {
+		if strings.HasPrefix(line, "    .long ") {
+			n++
+		}
+	}
+	return n
+}
 
 // liftedAtOnce is the most instructions of a block that share addresses: their slow paths may be
 // emitted before the branches to them, which must stay in reach.
