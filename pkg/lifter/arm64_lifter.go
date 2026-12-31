@@ -1107,9 +1107,10 @@ func fixUpperHalves(inst x86asm.Inst, lines []string, start int, ymmFn bool, dea
 	rename := map[int]int{}
 	free := ^(reserved | scratch) & 0xffff0000
 	zeroed := zeroedLast(body) & legit
+	used := scratch
 	for n := 16; n < 32; n++ {
 		bit := uint32(1) << uint(n)
-		if scratch&bit == 0 || reserved&bit == 0 && dead&bit != 0 {
+		if used&bit == 0 || reserved&bit == 0 && dead&bit != 0 {
 			continue
 		}
 		to := free & dead

@@ -267,6 +267,11 @@ func TestRegressYmmUpperHalves(t *testing.T) {
 	l = liftBlockIn(t, true, "c5f05883c0000000") // vaddps xmm0, xmm1, [rbx+0xc0]
 	requireInOrder(t, "vaddps in a YMM function", l[0], "ldr q16, [x28, x16]", "fadd v0.4s, v1.4s, v16.4s", "movi v16.16b, #0")
 	forbid(t, "vaddps in a YMM function", l[0], "str q30, [sp, #-16]!")
+	// VDPPS has two scratch registers and one such upper half: one register to save, not two.
+	l = liftBlockIn(t, true, "c4e37940d87f") // vdpps xmm3, xmm0, xmm0, 0x7f
+	if n := strings.Count(strings.Join(l[0], "\n"), "[sp, #-"); n != 1 || strings.Contains(l[0][1], "stp") {
+		t.Errorf("vdpps in a YMM function saves more than one register:\n%s", strings.Join(l[0], "\n"))
+	}
 	l = liftBlockIn(t, true, "f30f51c0") // sqrtss xmm0, xmm0
 	requireInOrder(t, "sqrtss in a YMM function", l[0], "str q30, [sp, #-16]!", "fsqrt s30, s0", "mov v0.s[0], v30.s[0]", "ldr q30, [sp], #16")
 	forbid(t, "sqrtss in a YMM function", l[0], "movi v16.16b, #0")
