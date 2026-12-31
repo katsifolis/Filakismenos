@@ -44,8 +44,24 @@ Two observations:
 2. The zero-division form is only faster because it also drops the second counter read, and it is
    wrong by a factor of 2.13 at 1 GHz.
 
-So the current lowering is kept unchanged. A shorter sequence would add instructions (frequency
-test, branch, extra immediates) for no measurable gain.
+So the two divisions stay. A shorter sequence would add instructions (frequency test, branch, extra
+immediates) for no measurable gain.
+
+## The frequency comes from memory
+
+Added 2026-12-31. The table above times both variants with a read of `CNTFRQ_EL0` in every round, and
+that read is the expensive part. Measured on an Apple M4 as extra cycles over a stream of
+independent instructions, median of 15:
+
+| | Efficiency core | Performance core |
+|---|---:|---:|
+| `mrs cntfrq_el0` alone | 19.6 | 4.8 |
+| Whole lowering, frequency read each time | 36.5 | 13.3 |
+| Whole lowering, frequency loaded from memory | 11.0 | 0.6 |
+
+The runtime therefore reads the register once, before guest code runs (`recomp_cntfrq` in
+[recomp_runtime.c](../pkg/runtime/core/recomp_runtime.c)), and the lowering loads that value. The
+arithmetic, and so every value the guest sees, is the same.
 
 ## Limits of this measurement
 
